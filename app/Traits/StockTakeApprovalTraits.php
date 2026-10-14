@@ -74,12 +74,7 @@ trait StockTakeApprovalTraits
             ->get();
 
         return $rows->map(function ($r) use ($cg, $branch) {
-            $current = (float) DB::connection($cg)->table('V_STOCK_CHECK')
-                ->where('CITRN_ITMCD', $r->STK_ITMCD)
-                ->where('CITRN_LOCCD', $r->STK_LOC)
-                // Balance is per branch; the same location code exists in each.
-                ->where('CITRN_BRANCH', $branch)
-                ->sum('CITRN_ITMQT');
+            $current = $this->liveStock($cg, $r->STK_ITMCD, $r->STK_LOC, $branch);
 
             $target = (float) $r->STK_TARGET;
             $diff = $current - $target; // >0 surplus => ADJ-OUT ; <0 deficit => ADJ-INC

@@ -992,12 +992,7 @@ class InventoryController extends Controller
     {
         $req->validate(['item' => 'required|string', 'loc' => 'required|string']);
 
-        $stock = (float) DB::connection($this->dedicatedConnection)->table('V_STOCK_CHECK')
-            ->where('CITRN_ITMCD', $req->item)
-            ->where('CITRN_LOCCD', $req->loc)
-            // Balance is per branch; the same location code exists in every branch.
-            ->where('CITRN_BRANCH', Auth::user()->branch)
-            ->sum('CITRN_ITMQT');
+        $stock = $this->liveStock($this->dedicatedConnection, $req->item, $req->loc, Auth::user()->branch);
 
         return ['item' => $req->item, 'loc' => $req->loc, 'stock' => $stock];
     }
@@ -1040,12 +1035,7 @@ class InventoryController extends Controller
         // A decrease must not exceed the live balance.
         foreach ($req->rows as $r) {
             if ($r['type'] === 'OUT') {
-                $stock = (float) DB::connection($this->dedicatedConnection)->table('V_STOCK_CHECK')
-                    ->where('CITRN_ITMCD', $r['item'])
-                    ->where('CITRN_LOCCD', $r['loc'])
-                    // Balance is per branch; the same location code exists in each.
-                    ->where('CITRN_BRANCH', Auth::user()->branch)
-                    ->sum('CITRN_ITMQT');
+                $stock = $this->liveStock($this->dedicatedConnection, $r['item'], $r['loc'], Auth::user()->branch);
                 if (abs((float) $r['qty']) > $stock + 0.0001) {
                     return response()->json([[
                         "Cannot decrease {$r['item']} at {$r['loc']} by {$r['qty']} - current stock is {$stock}."

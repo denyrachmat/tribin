@@ -41,48 +41,65 @@ trait StockAdjustmentTraits
         $cg = $cg ?: ($this->dedicatedConnection ?? null);
         $branch = Auth::check() ? Auth::user()->branch : null;
         $by = Auth::check() ? Auth::user()->nick_name : null;
-        $docno = $this->nextAdjDocno($cg);
 
-        $head = T_RCV_HEAD::on($cg)->create([
-            'TRCV_DOCNO' => $docno,
-            'TRCV_RCVCD' => $docno,
-            'TRCV_BRANCH' => $branch,
-            'TRCV_ISSUDT' => date('Y-m-d'),
-            'TRCV_SUBMITTED_AT' => now(),
-            'TRCV_SUBMITTED_BY' => $by,
-            'TRCV_SUPCD' => '',
-            'TRCV_STK_STATUS' => 'PENDING_APPROVAL',
-            'TRCV_STK_APPROVAL_NOTE' => $note, // submitter reason; approver sees it in History
-            'created_by' => $by,
-        ]);
+        // One transaction for the whole submit: header, stage rows and the
+        // approval-log row land together or not at all. Before this, the log
+        // insert ran outside any transaction, so its failure (type NOT NULL)
+        // left a header + stage rows visible to the queue with a NULL status -
+        // the orphan ids 550/551 on staging.
+        return DB::connection($cg)->transaction(function () use ($cg, $rows, $note, $branch, $by) {
+            $docno = $this->nextAdjDocno($cg);
 
-        $now = now();
-        $stageRows = [];
-        foreach ($rows as $r) {
-            $delta = $r['type'] === 'INC' ? abs((float) $r['qty']) : abs((float) $r['qty']) * -1;
-            $stageRows[] = [
-                'STK_DOCNO' => $docno,
-                'STK_HEADID' => $head->id,
-                'STK_ITMCD' => $r['item'],
-                'STK_ITMNM' => $r['item_name'] ?? '',
-                'STK_LOC' => $r['loc'],
-                'STK_TARGET' => $delta, // signed: +increase / -decrease
-                'STK_PRC_BUY' => $r['price'] ?? 0,
-                'STK_UOM' => $r['uom'] ?? '',
-                'STK_BRANCH' => $branch,
-                'STK_STATE' => 0,
+            $head = T_RCV_HEAD::on($cg)->create([
+                'TRCV_DOCNO' => $docno,
+                'TRCV_RCVCD' => $docno,
+                'TRCV_BRANCH' => $branch,
+                'TRCV_ISSUDT' => date('Y-m-d'),
+                'TRCV_SUBMITTED_AT' => now(),
+                'TRCV_SUBMITTED_BY' => $by,
+                'TRCV_SUPCD' => '',
+                'TRCV_STK_STATUS' => 'PENDING_APPROVAL',
+                'TRCV_STK_APPROVAL_NOTE' => $note, // submitter reason; approver sees it in History
                 'created_by' => $by,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ];
-        }
-        DB::connection($cg)->table('T_STK_STAGE')->insert($stageRows);
+            ]);
 
-        $this->approvalLog('STK', $docno, self::APRV_SUBMITTED,
-            'Adjustment submitted - ' . count($stageRows) . ' row(s), awaiting approval' . ($note ? ' | Reason: ' . $note : ''),
-            ['rows' => count($stageRows), 'note' => $note], $cg, $branch);
+            // The gate columns must actually be persisted; a silent
+            // mass-assignment drop is what produced the NULL-status orphans.
+            if ($head->TRCV_STK_STATUS !== 'PENDING_APPROVAL') {
+                throw new \RuntimeException(
+                    "Adjustment {$docno}: header status did not persist (TRCV_STK_STATUS=" .
+                    var_export($head->TRCV_STK_STATUS, true) . ') - refusing to leave an orphan batch.'
+                );
+            }
 
-        return ['docno' => $docno, 'head_id' => $head->id, 'rows' => count($stageRows)];
+            $now = now();
+            $stageRows = [];
+            foreach ($rows as $r) {
+                $delta = $r['type'] === 'INC' ? abs((float) $r['qty']) : abs((float) $r['qty']) * -1;
+                $stageRows[] = [
+                    'STK_DOCNO' => $docno,
+                    'STK_HEADID' => $head->id,
+                    'STK_ITMCD' => $r['item'],
+                    'STK_ITMNM' => $r['item_name'] ?? '',
+                    'STK_LOC' => $r['loc'],
+                    'STK_TARGET' => $delta, // signed: +increase / -decrease
+                    'STK_PRC_BUY' => $r['price'] ?? 0,
+                    'STK_UOM' => $r['uom'] ?? '',
+                    'STK_BRANCH' => $branch,
+                    'STK_STATE' => 0,
+                    'created_by' => $by,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            }
+            DB::connection($cg)->table('T_STK_STAGE')->insert($stageRows);
+
+            $this->approvalLog('STK', $docno, self::APRV_SUBMITTED,
+                'Adjustment submitted - ' . count($stageRows) . ' row(s), awaiting approval' . ($note ? ' | Reason: ' . $note : ''),
+                ['rows' => count($stageRows), 'note' => $note], $cg, $branch);
+
+            return ['docno' => $docno, 'head_id' => $head->id, 'rows' => count($stageRows)];
+        });
     }
 
     /** Batches awaiting an approver (adjustments only: ADJ- prefix). */
@@ -142,12 +159,7 @@ trait StockAdjustmentTraits
             ->get();
 
         return $rows->map(function ($r) use ($cg, $branch) {
-            $current = (float) DB::connection($cg)->table('V_STOCK_CHECK')
-                ->where('CITRN_ITMCD', $r->STK_ITMCD)
-                ->where('CITRN_LOCCD', $r->STK_LOC)
-                // Balance is per branch; the same location code exists in each.
-                ->where('CITRN_BRANCH', $branch)
-                ->sum('CITRN_ITMQT');
+            $current = $this->liveStock($cg, $r->STK_ITMCD, $r->STK_LOC, $branch);
 
             $delta = (float) $r->STK_TARGET; // signed
             $after = $current + $delta;

@@ -11,6 +11,7 @@ use App\Http\Controllers\ConditionController;
 use App\Http\Controllers\CustomerController;
 use App\Http\Controllers\DeliveryController;
 use App\Http\Controllers\DistancePriceController;
+use App\Http\Controllers\SolarPriceController;
 use App\Http\Controllers\HomeController;
 use App\Http\Controllers\InventoryController;
 use App\Http\Controllers\InvoiceController;
@@ -148,6 +149,15 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('', [DistancePriceController::class, 'search']);
             Route::post('', [DistancePriceController::class, 'simpan']);
             Route::put('{id}', [DistancePriceController::class, 'update']);
+        });
+
+        # Terkait Harga Solar per Liter
+        Route::prefix('solar-price')->group(function () {
+            Route::get('form', [SolarPriceController::class, 'index']);
+            Route::post('import', [SolarPriceController::class, 'importFromAnotherCompany']);
+            Route::get('', [SolarPriceController::class, 'search']);
+            Route::post('', [SolarPriceController::class, 'simpan']);
+            Route::put('{id}', [SolarPriceController::class, 'update']);
         });
 
         # Terkait SPK , Surat Perintah Kerja

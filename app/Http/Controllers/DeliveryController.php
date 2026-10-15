@@ -32,6 +32,7 @@ use App\Traits\gencodeTraits;
 use App\Traits\ItemMappingTraits;
 use App\Traits\LocationTraits;
 use App\Traits\SpkFuelTraits;
+use App\Support\Solar\SolarRateResolver;
 use App\Models\hrm\HRMEmployee;
 
 use Barryvdh\DomPDF\Facade\Pdf;
@@ -249,6 +250,14 @@ class DeliveryController extends Controller
         }
 
         # ubah data header
+        $solar = SolarRateResolver::resolve(
+            $request->CSPK_SUPPLIER,
+            $request->CSPK_LITER,
+            $this->dedicatedConnection,
+            Auth::user()->branch,
+            SolarRateResolver::LEGACY_UPDATE_SPK_RATE
+        );
+
         $affectedRow = C_SPK::on($this->dedicatedConnection)
             ->where('id', base64_decode($request->id))
             ->update([
@@ -260,7 +269,7 @@ class DeliveryController extends Controller
                 'CSPK_SUPPLIER' => $request->CSPK_SUPPLIER,
                 'CSPK_LITER_EXISTING' => $request->CSPK_LITER_EXISTING,
                 'CSPK_LITER' => $request->CSPK_LITER,
-                'CSPK_UANG_SOLAR' => $request->CSPK_SUPPLIER == 'SPBU' ? 6800 * $request->CSPK_LITER : 10000 * $request->CSPK_LITER,
+                'CSPK_UANG_SOLAR' => $solar['amount'],
                 'CSPK_UANG_MAKAN' => $request->CSPK_UANG_MAKAN,
                 'CSPK_UANG_MANDAH' => $request->CSPK_UANG_MANDAH,
                 'CSPK_UANG_PENGINAPAN' => $request->CSPK_UANG_PENGINAPAN,
@@ -1621,6 +1630,14 @@ class DeliveryController extends Controller
             $LastLine++;
             $newDocCode = date('Y') . '-' . substr('0000' . $LastLine, -5);
         }
+        $solar = SolarRateResolver::resolve(
+            $request->CSPK_SUPPLIER,
+            $request->CSPK_LITER ? $request->CSPK_LITER : 0,
+            $this->dedicatedConnection,
+            Auth::user()->branch,
+            SolarRateResolver::LEGACY_SAVE_SPK_RATE
+        );
+
         $PreparedData = [
             'CSPK_REFF_DOC' => $request->CSPK_REFF_DOC,
             'CSPK_PIC_AS' => $request->CSPK_PIC_AS,
@@ -1631,7 +1648,7 @@ class DeliveryController extends Controller
             'CSPK_SUPPLIER' => $request->CSPK_SUPPLIER,
             'CSPK_LITER_EXISTING' => $request->CSPK_LITER_EXISTING ? $request->CSPK_LITER_EXISTING : 0,
             'CSPK_LITER' => $request->CSPK_LITER ? $request->CSPK_LITER : 0,
-            'CSPK_UANG_SOLAR' => $request->CSPK_SUPPLIER == 'SPBU' ? 6800 * $request->CSPK_LITER : 0 * $request->CSPK_LITER,
+            'CSPK_UANG_SOLAR' => $solar['amount'],
             'CSPK_UANG_MAKAN' => $request->CSPK_UANG_MAKAN,
             'CSPK_UANG_MANDAH' => $request->CSPK_UANG_MANDAH,
             'CSPK_UANG_PENGINAPAN' => $request->CSPK_UANG_PENGINAPAN,

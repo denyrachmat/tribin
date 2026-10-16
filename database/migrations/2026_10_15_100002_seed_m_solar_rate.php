@@ -54,9 +54,14 @@ return new class extends Migration
                     ->first();
 
                 if ($existing) {
-                    // Never overwrite a row an owner (or another migration run with
-                    // edits) has taken over; only refresh untouched seed rows.
-                    if ($existing->created_by !== self::SEED_USER) {
+                    // Never overwrite a row an owner has taken over. The menu
+                    // (SolarPriceController::update/simpan) writes `updated_by`
+                    // and leaves `created_by` at SEED_USER - so guarding on
+                    // created_by alone let a deploy re-run silently reset an
+                    // owner's rate back to the seeded default (verified defect).
+                    $untouched = $existing->created_by === self::SEED_USER
+                        && empty($existing->updated_by);
+                    if (!$untouched) {
                         continue;
                     }
                     DB::table('M_SOLAR_RATE')
@@ -85,6 +90,15 @@ return new class extends Migration
             return;
         }
 
-        DB::table('M_SOLAR_RATE')->where('created_by', self::SEED_USER)->delete();
+        // Only remove rows still owned by the seed. A rollback must never delete
+        // a rate the owner configured from the menu: the menu leaves created_by
+        // at SEED_USER and only sets updated_by, so filter on both (verified
+        // defect - down() used to delete owner-edited rates).
+        DB::table('M_SOLAR_RATE')
+            ->where('created_by', self::SEED_USER)
+            ->where(function ($q) {
+                $q->whereNull('updated_by')->orWhere('updated_by', '');
+            })
+            ->delete();
     }
 };

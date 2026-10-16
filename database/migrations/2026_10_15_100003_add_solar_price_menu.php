@@ -33,12 +33,20 @@ return new class extends Migration
 
     public function up(): void
     {
-        // Only the default connection holds the menus/menu_roles the sidebar reads.
-        // A per-company `migrate` run (the connections where the CG masters live)
-        // would otherwise insert AR into that company's vestigial menus copy, where
-        // nobody ever looks - a silent divergence, not an error. Guarded here so the
-        // deploy can run this file against any connection harmlessly.
-        if ($this->getConnection() !== config('database.default')) {
+        // Only the DEFAULT connection holds the menus/menu_roles the sidebar
+        // reads. A per-company `migrate` run (the connections where the CG
+        // masters live) would otherwise insert AR into that company's menus
+        // copy (jatpt has 24 rows of its own), where nobody ever looks.
+        //
+        // NOTE: do NOT test `$this->getConnection()` here - Laravel's Migrator
+        // never assigns a migration's `$connection` property, so it is always
+        // NULL, and `--database=X` mutates config('database.default') instead.
+        // The always-true guard that used to sit here made this migration a
+        // silent no-op on EVERY connection (measured on staging). Compare the
+        // connection actually in use against the app's primary connection.
+        $current = DB::connection()->getName();
+        $primary = env('DB_CONNECTION', 'mysql');
+        if ($current !== $primary) {
             return;
         }
 
@@ -108,7 +116,11 @@ return new class extends Migration
 
     public function down(): void
     {
-        if ($this->getConnection() !== config('database.default')) {
+        // Same connection test as up() - never use $this->getConnection(), the
+        // Migrator leaves it NULL (see the note in up()).
+        $current = DB::connection()->getName();
+        $primary = env('DB_CONNECTION', 'mysql');
+        if ($current !== $primary) {
             return;
         }
 

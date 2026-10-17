@@ -18,9 +18,12 @@ use Illuminate\Support\Facades\Log;
  * inside each company database. Resolution: SPBU row -> the SPBU rate; anything
  * else -> the NON-SPBU rate.
  *
- * When the master has no row for the branch, the resolver falls back to the
- * literal that path used before, logs a warning and carries on - an unconfigured
- * master must never block an SPK save.
+ * When the master has no row for the branch, the resolver falls back to ONE
+ * per-type literal that BOTH paths share - an owner who has not configured a
+ * branch (or an actor whose branch is not in M_BRANCH at all, e.g. '-') must not
+ * get a different CSPK_UANG_SOLAR depending on which write path saved it. That
+ * was the original defect, and a per-path fallback only hid it while a master
+ * row happened to exist. A warning is logged and the save still succeeds.
  */
 class SolarRateResolver
 {
@@ -28,12 +31,16 @@ class SolarRateResolver
 
     public const TYPE_NON_SPBU = 'NON-SPBU';
 
-    /** Literals quoted from the two original call sites; used only as fallback. */
+    /** Fallback literals, one per supplier type - the SAME for both write paths. */
     public const LEGACY_SPBU_RATE = 6800.0;
 
-    public const LEGACY_UPDATE_SPK_RATE = 10000.0;
-
-    public const LEGACY_SAVE_SPK_RATE = 0.0;
+    /**
+     * NON-SPBU fallback. 0, not 10000: measured on staging, 57 of 59 live
+     * non-SPBU rows are 0/litre (saveSPK dominates) and only 2 retail rows show
+     * 10000. Falling back to 10000 would deduct from DRIVER_SEWA_* incentives for
+     * stock fuel nobody priced. The owner sets the real rate on the AR screen.
+     */
+    public const LEGACY_NON_SPBU_RATE = 0.0;
 
     public const SOURCE_MASTER = 'master';
 
@@ -55,12 +62,16 @@ class SolarRateResolver
     /**
      * The decision itself, with no database involved so the rule is testable alone.
      *
-     * @param  mixed  $supplier         the SPK's supplier value
-     * @param  mixed  $configuredRate   rate from the master, or null when unconfigured
-     * @param  float  $legacyNonSpbuRate  literal this caller used before (LEGACY_*)
+     * There is deliberately no per-caller fallback argument: the fallback is a
+     * property of the supplier type, not of the write path that asked. Passing one
+     * in is what let saveSPK (0) and updateSPK (10000) disagree on a branch with no
+     * master row.
+     *
+     * @param  mixed  $supplier        the SPK's supplier value
+     * @param  mixed  $configuredRate  rate from the master, or null when unconfigured
      * @return array{type: string, rate: float, source: string}
      */
-    public static function decide($supplier, $configuredRate, float $legacyNonSpbuRate): array
+    public static function decide($supplier, $configuredRate): array
     {
         $type = self::supplierType($supplier);
 
@@ -70,7 +81,7 @@ class SolarRateResolver
 
         return [
             'type' => $type,
-            'rate' => $type === self::TYPE_SPBU ? self::LEGACY_SPBU_RATE : $legacyNonSpbuRate,
+            'rate' => $type === self::TYPE_SPBU ? self::LEGACY_SPBU_RATE : self::LEGACY_NON_SPBU_RATE,
             'source' => self::SOURCE_FALLBACK,
         ];
     }
@@ -84,17 +95,15 @@ class SolarRateResolver
     /**
      * The one entry point both SPK write paths call.
      *
-     * @param  float  $legacyNonSpbuRate  that path's historic non-SPBU literal, used
-     *                                    only while the master is unconfigured
      * @return array{type: string, rate: float, source: string, amount: float}
      */
-    public static function resolve($supplier, $liters, ?string $cg, ?string $branch, float $legacyNonSpbuRate): array
+    public static function resolve($supplier, $liters, ?string $cg, ?string $branch): array
     {
         $type = self::supplierType($supplier);
-        $decision = self::decide($supplier, self::configuredRate($cg, $branch, $type), $legacyNonSpbuRate);
+        $decision = self::decide($supplier, self::configuredRate($cg, $branch, $type));
 
         if ($decision['source'] === self::SOURCE_FALLBACK) {
-            Log::warning('spk-solar: no ' . self::TABLE . ' row, using the legacy per-path rate', [
+            Log::warning('spk-solar: no ' . self::TABLE . ' row, using the shared per-type fallback rate', [
                 'company' => $cg,
                 'branch' => $branch,
                 'supplier_type' => $type,

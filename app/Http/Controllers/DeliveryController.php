@@ -254,8 +254,7 @@ class DeliveryController extends Controller
             $request->CSPK_SUPPLIER,
             $request->CSPK_LITER,
             $this->dedicatedConnection,
-            Auth::user()->branch,
-            SolarRateResolver::LEGACY_UPDATE_SPK_RATE
+            Auth::user()->branch
         );
 
         $affectedRow = C_SPK::on($this->dedicatedConnection)
@@ -1634,8 +1633,7 @@ class DeliveryController extends Controller
             $request->CSPK_SUPPLIER,
             $request->CSPK_LITER ? $request->CSPK_LITER : 0,
             $this->dedicatedConnection,
-            Auth::user()->branch,
-            SolarRateResolver::LEGACY_SAVE_SPK_RATE
+            Auth::user()->branch
         );
 
         $PreparedData = [

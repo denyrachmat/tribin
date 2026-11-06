@@ -583,30 +583,30 @@ class InvoiceController extends Controller
             ->table('T_DLVORDHEAD as h')
             ->selectRaw("CONCAT($parentExpr, ' - ', c.MCUS_CUSNM) AS LABEL")
             ->selectRaw("$parentExpr AS TDLVORD_DLVCD")
-            ->selectRaw("ANY_VALUE(s.TSLO_QUOCD) AS TSLO_QUOCD")
-            ->selectRaw("ANY_VALUE(s.TSLO_SLOCD) AS TSLO_SLOCD")
-            ->selectRaw("ANY_VALUE(h.TDLVORD_CONDGRP) AS TDLVORD_CONDGRP")
-            ->selectRaw("ANY_VALUE(h.TDLVORD_INVCD) AS TDLVORD_INVCD")
-            ->selectRaw("ANY_VALUE(c.MCUS_CUSNM) AS MCUS_CUSNM")
-            ->selectRaw("ANY_VALUE(c.MCUS_CUSCD) AS MCUS_CUSCD")
-            ->selectRaw("ANY_VALUE(c.MCUS_CUSCD) AS TDLVORD_CUSCD")
+            ->selectRaw("MAX(s.TSLO_QUOCD) AS TSLO_QUOCD")
+            ->selectRaw("MAX(s.TSLO_SLOCD) AS TSLO_SLOCD")
+            ->selectRaw("MAX(h.TDLVORD_CONDGRP) AS TDLVORD_CONDGRP")
+            ->selectRaw("MAX(h.TDLVORD_INVCD) AS TDLVORD_INVCD")
+            ->selectRaw("MAX(c.MCUS_CUSNM) AS MCUS_CUSNM")
+            ->selectRaw("MAX(c.MCUS_CUSCD) AS MCUS_CUSCD")
+            ->selectRaw("MAX(c.MCUS_CUSCD) AS TDLVORD_CUSCD")
             ->selectRaw("
         CASE 
-            WHEN ANY_VALUE(h.TDLVORD_TYPE) = 1 THEN 'Sales'
-            WHEN ANY_VALUE(h.TDLVORD_TYPE) = 2 THEN 'Combined'
-            WHEN ANY_VALUE(h.TDLVORD_TYPE) = 3 THEN 'Return PO'
-            WHEN ANY_VALUE(h.TDLVORD_TYPE) = 4 THEN 'Internal Service'
-            WHEN ANY_VALUE(h.TDLVORD_TYPE) = 5 THEN 'POS'
+            WHEN MAX(h.TDLVORD_TYPE) = 1 THEN 'Sales'
+            WHEN MAX(h.TDLVORD_TYPE) = 2 THEN 'Combined'
+            WHEN MAX(h.TDLVORD_TYPE) = 3 THEN 'Return PO'
+            WHEN MAX(h.TDLVORD_TYPE) = 4 THEN 'Internal Service'
+            WHEN MAX(h.TDLVORD_TYPE) = 5 THEN 'POS'
             ELSE 'Other'
         END AS DLV_TYPE_DESC
     ")
-            ->selectRaw("ANY_VALUE(h.TDLVORD_ISSUDT) AS TDLVORD_ISSUDT")
-            ->selectRaw("ANY_VALUE(h.TDLVORD_TYPE) AS TDLVORD_TYPE")
-            ->selectRaw("ANY_VALUE(qh.TQUO_ATTN) AS TQUO_ATTN")
-            ->selectRaw("ANY_VALUE(qh.TQUO_SBJCT) AS TQUO_SBJCT")
-            ->selectRaw("ANY_VALUE(c.MCUS_TELNO) AS MCUS_TELNO")
-            ->selectRaw("ANY_VALUE(s.TSLO_POCD) AS TSLO_POCD")
-            ->selectRaw("ANY_VALUE(h.TDLVORD_REMARK) AS TDLVORD_LOC")
+            ->selectRaw("MAX(h.TDLVORD_ISSUDT) AS TDLVORD_ISSUDT")
+            ->selectRaw("MAX(h.TDLVORD_TYPE) AS TDLVORD_TYPE")
+            ->selectRaw("MAX(qh.TQUO_ATTN) AS TQUO_ATTN")
+            ->selectRaw("MAX(qh.TQUO_SBJCT) AS TQUO_SBJCT")
+            ->selectRaw("MAX(c.MCUS_TELNO) AS MCUS_TELNO")
+            ->selectRaw("MAX(s.TSLO_POCD) AS TSLO_POCD")
+            ->selectRaw("MAX(h.TDLVORD_REMARK) AS TDLVORD_LOC")
             ->selectRaw("MAX(h.PRINTCNT_GSH) AS PRINTCNT_GSH")
             ->selectRaw("MAX(h.PRINTCNT_INV) AS PRINTCNT_INV")
             ->selectRaw("MAX(h.PRINTCNT_RCT) AS PRINTCNT_RCT")

@@ -1353,19 +1353,31 @@ class DeliveryController extends Controller
         $getUsers = HRMEmployee::select('employee_id as nick_name', 'full_name as name', 'job_position')
             ->whereIn('job_position', $getListPos);
 
-        if ($request->has('filter')) {
-            foreach ($request->filter as $field => $criteria) {
-                if (is_array($criteria)) {
-                    $op = $criteria['op'] ?? 'like';
-                    $val = $criteria['value'] ?? $criteria;
-                    if ($op === 'in') {
-                        $getUsers->whereIn($field, (array) $val);
-                    } else {
-                        $getUsers->where($field, $op, $op === 'like' ? "%{$val}%" : $val);
-                    }
-                } else {
-                    $getUsers->where($field, $criteria);
-                }
+        // Boundary: the SPA sends the apiOpt "filter" descriptor through
+        // unchanged (value is often {method,search_by,search_value}, applied
+        // client-side). Only a scalar value is a real server-side filter;
+        // interpolating an array here raised "Array to string conversion".
+        $allowedFields = ['employee_id', 'full_name', 'job_position'];
+        foreach ((array) $request->input('filter', []) as $field => $criteria) {
+            if (!in_array($field, $allowedFields, true)) {
+                abort(422, "Unsupported filter field: {$field}");
+            }
+
+            $op = is_array($criteria) ? ($criteria['op'] ?? 'like') : '=';
+            $val = is_array($criteria) ? ($criteria['value'] ?? null) : $criteria;
+
+            if (is_array($val) || $val === null || $val === '') {
+                continue; // client-side filter descriptor, not a server filter
+            }
+
+            if (!in_array($op, ['like', '=', '<>', '>', '<', '>=', '<='], true)) {
+                abort(422, "Unsupported filter operator: {$op}");
+            }
+
+            if ($op === 'like') {
+                $getUsers->where($field, 'like', '%' . $val . '%');
+            } else {
+                $getUsers->where($field, $op, $val);
             }
         }
 

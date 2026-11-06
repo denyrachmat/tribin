@@ -213,8 +213,15 @@ onMounted(() => {
 const getDataforSelectAPI = async (optApi, searchValue) => {
   loadingAPI.value = true;
   try {
+    // GENCODE stores this url as an absolute production origin. Resolve only
+    // its path against the env-scoped api_web baseURL so staging calls staging
+    // (api_web baseURL comes from TRIBIN_ENV). Non-absolute urls pass through.
+    const url = /^https?:\/\//i.test(optApi.url || "")
+      ? new URL(optApi.url).pathname
+      : optApi.url;
+
     const response = await api_web[optApi.method](
-      optApi.url,
+      url,
       optApi.data || {},
       optApi.headers || {}
     );

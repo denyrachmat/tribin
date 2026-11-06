@@ -271,7 +271,13 @@ import { api, api_web } from "boot/axios";
 import dynamicForms from "components/dynamicForms.vue";
 
 const tab = ref("items");
-const loading = ref(false);
+// loading must stay true while ANY of the concurrent onMounted requests is in
+// flight; a single shared boolean let the first response clear it. One bounded
+// counter, no framework.
+const pendingRequests = ref(0);
+const loading = computed(() => pendingRequests.value > 0);
+const beginLoading = () => { pendingRequests.value += 1; };
+const endLoading = () => { pendingRequests.value = Math.max(0, pendingRequests.value - 1); };
 const dataDelivery = ref([]);
 const listForms = ref([]);
 const formsData = ref({});
@@ -391,7 +397,7 @@ onMounted(() => {
 });
 
 const getDetailData = async (dlvcd) => {
-  loading.value = true;
+  beginLoading();
   try {
     const response = await api_web.post("invoices/getDataDetailByDoc", {
       dlvcd: dlvcd,
@@ -414,13 +420,13 @@ const getDetailData = async (dlvcd) => {
       icon: "report_problem",
     });
   } finally {
-    loading.value = false;
+    endLoading();
   }
 };
 
 const getGencodeData = async (val) => {
   console.log("Selected Branch ID:", val);
-  loading.value = true;
+  beginLoading();
   try {
     const response = await api_web.post(
       `/gencode/getGencodeList/${val.TDLVORD_BRANCH}`,
@@ -475,7 +481,7 @@ const getGencodeData = async (val) => {
       icon: "report_problem",
     });
   } finally {
-    loading.value = false;
+    endLoading();
   }
 };
 
@@ -503,7 +509,7 @@ const convToSubmit = computed(() => {
 });
 
 const getCostData = () => {
-  loading.value = true;
+  beginLoading();
   api_web
     .get(`delivery/document/${btoa(props.data.TDLVORD_DLVCD)}`, {
       TDLVORDDETA_BRANCH: props.data.TDLVORD_BRANCH,
@@ -521,7 +527,7 @@ const getCostData = () => {
       });
     })
     .finally(() => {
-      loading.value = false;
+      endLoading();
     });
 };
 

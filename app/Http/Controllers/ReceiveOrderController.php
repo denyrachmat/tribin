@@ -243,7 +243,11 @@ class ReceiveOrderController extends Controller
                 'TSLODETA_BRANCH' => Auth::user()->branch
             ];
 
-            $totalAmount += $request->TSLODETA_PRC[$i];
+            // Tax base is the transaction amount, i.e. QTY * PRC - the same
+            // contract saveAPI() already used. Summing PRC alone is only equal
+            // when every line has qty 1; with qty > 1 it under-states the base
+            // and therefore the tax. Deliberately not kept for compatibility.
+            $totalAmount += $request->TSLODETA_ITMQT[$i] * $request->TSLODETA_PRC[$i];
         }
 
         T_SLOHEAD::on($this->dedicatedConnection)->create($quotationHeader);

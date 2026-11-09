@@ -1,3 +1,7 @@
+-- NOT_DEPLOYED_BY_PERSISTED_TAX_RELEASE
+-- Retained for reference only. Production does not contain V_SALES_REPORT_TMP (verified 2026-11-09:
+-- absent from information_schema, referenced by no view, no app/routes code, and no production
+-- pushdown procedure). The persisted-tax release does NOT create or modify this object in production.
 -- V_SALES_REPORT_TMP for jatpower_jos_jatcv (generated from the PRODUCTION definition,
 -- so it is native to the prod MySQL 5.7 server).
 -- Single change: TSLO_BRANCH added to SELECT and GROUP BY.

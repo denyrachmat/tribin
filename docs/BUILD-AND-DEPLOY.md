@@ -10,7 +10,8 @@ separate host and a separate decision.
 ## What changed, and why this doc exists
 
 Three things in the build path were wrong or undocumented. Fixed on the staging
-branch (`feature/cg-transfer-barcode-register`), not pushed:
+branch (`feature/cg-transfer-barcode-register`, tip `ebe270042`, pushed — same
+sha as origin):
 
 | Commit | Change |
 |---|---|
@@ -72,24 +73,47 @@ Verified outputs after step 4:
   and that is a change to review, not to paper over with a plain `yarn install`.
 
 - **`build:staging`, not `build`** — this is the one that bites silently.
-  `tribinapp/quasar.config.js` maps `TRIBIN_ENV` to the API URL and **defaults
-  to production when the variable is unset**. Plain `yarn run build` on the
-  staging box bakes `https://jos.jatpowerindo.co.id/api/` into the SPA. The
-  `build:staging` script (`TRIBIN_ENV=staging yarn run build`) is what makes a
-  staging build actually staging. Check it if you ever doubt a build:
+  `tribinapp/quasar.config.js` resolves the API base URL from `TRIBIN_API` /
+  `TRIBIN_API_WEB`, else from the `TRIBIN_ENV` preset, and there is **no
+  default**. A build with neither set fails hard (exit non-zero), and so does a
+  build whose resolved URL contains the production hostname — even when an
+  operator sets it explicitly. Plain `yarn run build` on the staging box
+  therefore cannot bake a prod URL into the SPA. The `build:staging` script
+  (`TRIBIN_ENV=staging yarn run build`) is what makes a staging build actually
+  staging. Check it if you ever doubt a build:
 
   ```bash
   grep -rl jos.idprofitsol.com tribinapp/dist/spa/assets | wc -l   # expect > 0
   grep -rl jos.jatpowerindo.co.id tribinapp/dist/spa/assets | wc -l # expect 0
   ```
 
+- **The accounting key is server-side only.** `TRIBIN_API_ACC` and
+  `TRIBIN_API_KEY_ACC` are **not** build inputs any more. The SPA never talks to
+  the accounting host: it calls `acc/feature-list` on the web origin, and the
+  Laravel proxy (`accTraits` + `AccountingIFController::featureList`) attaches
+  the accounting key server-side from `ACC_URL` / `ACC_KEY` / `ACC_ENABLED` in
+  the server's own `.env`. Do **not** set `TRIBIN_API_ACC` or
+  `TRIBIN_API_KEY_ACC` for a SPA build — a build that still needs them means the
+  client bundle would leak the key, which is exactly what was removed. They are
+  also no longer part of `build.env` in `tribinapp/quasar.config.js`, so setting
+  them has no effect on the bundle.
+
+  Verify the key left the build:
+
+  ```bash
+  grep -rl 'baseURL:""' tribinapp/dist/spa/assets | wc -l   # expect 0
+  grep -rl 'X-API-KEY' tribinapp/dist/spa/assets | wc -l     # expect 0
+  ```
+
 - **The `export PATH` line** — the default `node` on this box is
   `/usr/bin/node` **v12.22.9**. The yarn on this box is a corepack shim, and
-  under node 12 it fails immediately with a syntax error (`??=`). Yarn is also
-  not on the default PATH; it lives at `/home/jos.idprofitsol.com/node18/bin/yarn`
-  (yarn 3.6.1, pinned by `packageManager` in the root `package.json`). Node 18
-  works because `tribinapp/package.json` allows `^18`, and it is the interpreter
-  the existing `node_modules` tree was installed with.
+  under node 12 it fails immediately with a syntax error (`??=`). Yarn resolves
+  for the deploying user as `/home/profitsol/.local/bin/yarn` (a symlink into
+  `/home/jos.idprofitsol.com/node18/lib/node_modules/corepack/dist/yarn.js`,
+  yarn 3.6.1, pinned by `packageManager` in the root `package.json`). Node 18
+  works because `tribinapp/package.json` engines allow `^20 || ^18 || ^16`, and
+  `/home/jos.idprofitsol.com/node18/bin/node` is v18.20.8 — the interpreter the
+  existing `node_modules` tree was installed with.
 
 ### Order matters
 
@@ -219,6 +243,13 @@ always-safe fallback.
   `public/mix-manifest.json` and the gitignored
   `resources/views/tribinapp.blade.php` are build outputs. Expect them to
   change; do not hand-edit them.
+- **The queue worker does not pick up new code.** `tribin-worker.service` runs
+  `ExecStart=/usr/bin/php ... artisan queue:work redis --queue=stockTake,default`
+  with `/usr/bin/php` = PHP 8.3.33 (`composer.json` requires `^8.1`). There is no
+  reload hook on the build, so a job dispatched after a deploy still executes the
+  code that was loaded when the worker started. After any deploy that changes
+  PHP: `systemctl restart tribin-worker`, then confirm
+  `systemctl is-active tribin-worker` and that the unit is `enabled`.
 - The quasar build prints `Error when using sourcemap for reporting an error`
   for `itemRequestIndex.vue` and still reports `Build succeeded`. Pre-existing
   and harmless.
@@ -227,10 +258,35 @@ always-safe fallback.
 
 ## Rollback
 
+Restore the previous live files from a timestamped backup taken **from the box
+immediately before the change** — not from git. The staging checkout routinely
+carries uncommitted work from other cards, so `git checkout`/`git revert`
+discards work that was never committed and is not a rollback source.
+
+```bash
+ls -d /home/profitsol/.hermes/backups/tribin-frontend-*   # find the pre-change backup
+# copy the four files (or the whole public/ + blade pair) back, then:
+php -l <each restored .php>
+```
+
+For a deploy that only publishes frontend output, the rollback set is the pair
+`public/index.html` + `resources/views/tribinapp.blade.php` plus the
+`public/assets/` chunks they reference: restore the pair together, or the served
+document and the served bundle disagree. Both files are byte-identical by
+construction (`webpack.mix.js` copies `tribinapp/dist/spa/index.html` to each),
+so a rollback that restores only one of them is a broken rollback.
+
+Reverting the build *policy* commits is a separate, deliberate change — those
+commits are ancestors of the current HEAD and reverting them on a dirty tree
+would also revert unrelated work:
+
 ```bash
 git -C /home/jos.idprofitsol.com/tribin revert --no-edit 8580a9f09  # lockfile policy + build:staging
 git -C /home/jos.idprofitsol.com/tribin revert --no-edit 82d2959c7  # webpack.mix.js allow-list
 ```
 
-The pre-change lockfiles and a sha256 list are kept in the workspace backup
-referenced by the build-reproducibility report.
+The four lockfiles that existed before the policy change are recoverable from
+git history — `git ls-tree --name-only 8580a9f09^` lists them
+(`package-lock.json`, `bun.lockb`, `yarn.lock`, plus `.yarnrc.yml`). Only
+`yarn.lock` is tracked today; the others were deliberately dropped, so a
+rollback there is a history read, not a restore of a live file.

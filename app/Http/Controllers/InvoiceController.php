@@ -830,7 +830,7 @@ class InvoiceController extends Controller
             $out['spk'] = C_SPK::on($conn)
                 ->whereIn('CSPK_REFF_DOC', $dlvcds)
                 ->where('CSPK_BRANCH', Auth::user()->branch)
-                ->where('CSPK_PIC_AS', 'DRIVER')
+                ->whereIn('CSPK_PIC_AS', C_SPK::DRIVER_VALUES)
                 ->get()
                 ->groupBy('CSPK_REFF_DOC')
                 ->toArray();
@@ -1251,7 +1251,7 @@ class InvoiceController extends Controller
             ? C_SPK::on($this->dedicatedConnection)
                 ->where('CSPK_REFF_DOC', base64_decode($id))
                 ->where('CSPK_BRANCH', Auth::user()->branch)
-                ->where('CSPK_PIC_AS', 'DRIVER')
+                ->whereIn('CSPK_PIC_AS', C_SPK::DRIVER_VALUES)
                 ->get()
             : [];
 
@@ -1661,7 +1661,7 @@ class InvoiceController extends Controller
                     $f->leftjoin('M_CONDITIONS', 'MCOND_ID', 'M_CONDITIONS.id');
                 },
                 'spk' => function ($f) {
-                    $f->where('CSPK_PIC_AS', 'DRIVER');
+                    $f->whereIn('CSPK_PIC_AS', array_merge(C_SPK::DRIVER_VALUES, C_SPK::OPERATOR_VALUES));
                 },
                 'dlvsj'
             ])
@@ -1934,8 +1934,12 @@ class InvoiceController extends Controller
 
                 $this->fpdf->SetFont('Arial', '', 9);
                 $this->fpdf->SetXY(3, 30);
-                $this->fpdf->Cell(29, 5, 'Dengan kendaraan No. Pol: ' . (count($RSHeader->spk) > 0 ? $RSHeader->spk[0]->CSPK_VEHICLE_REGNUM . ', kami ' . ($type == 'out' ? 'kirimkan' : 'ambil') . ' barang-barang di bawah ini :' : ''), 0, 0, 'L');
-                if (count($RSHeader->spk) == 0) {
+                // Plate comes from the driver row when present (the spk closure now also
+                // loads operator rows, so [0] is no longer guaranteed to be the driver).
+                $plateRow = $RSHeader->spk->first(fn($s) => C_SPK::isDriver($s->CSPK_PIC_AS)) ?? $RSHeader->spk->first();
+                $plate = trim((string) optional($plateRow)->CSPK_VEHICLE_REGNUM);
+                $this->fpdf->Cell(29, 5, 'Dengan kendaraan No. Pol: ' . ($plate !== '' ? $plate . ', kami ' . ($type == 'out' ? 'kirimkan' : 'ambil') . ' barang-barang di bawah ini :' : ''), 0, 0, 'L');
+                if ($plate === '') {
                     $this->fpdf->SetXY(70, 30);
                     $this->fpdf->Cell(29, 5, ', kami ' . ($type == 'out' ? 'kirimkan' : 'ambil') . ' barang-barang di bawah ini :', 0, 0, 'L');
                 }
@@ -2098,13 +2102,13 @@ class InvoiceController extends Controller
                     $this->fpdf->SetFont('Arial', '', 9);
                     $this->fpdf->SetXY(15, $startCond + 3);
 
-                    $getDriverSPK = $RSHeader->spk->where('CSPK_PIC_AS', 'DRIVER')->first();
+                    $getDriverSPK = $RSHeader->spk->whereIn('CSPK_PIC_AS', C_SPK::DRIVER_VALUES)->first();
                     $getDriverProfile = !empty($getDriverSPK->CSPK_PIC_NAME) ? HRMEmployee::where('employee_id', $getDriverSPK->CSPK_PIC_NAME)->first() : '';
                     $getDriverProfile = !empty($getDriverProfile) ? $getDriverProfile->toArray() : ['full_name' => ''];
 
                     $spkCollection = collect($RSHeader->spk);
-                    $getOperator = optional($spkCollection->firstWhere('CSPK_PIC_AS', 'OPERATOR'))->CSPK_PIC_NAME ?? '-';
-                    $getDriver = optional($spkCollection->firstWhere('CSPK_PIC_AS', 'DRIVER'))->CSPK_PIC_NAME ?? '-';
+                    $getOperator = optional($spkCollection->first(fn($s) => C_SPK::isOperator($s->CSPK_PIC_AS)))->CSPK_PIC_NAME ?? '-';
+                    $getDriver = optional($spkCollection->first(fn($s) => C_SPK::isDriver($s->CSPK_PIC_AS)))->CSPK_PIC_NAME ?? '-';
 
                     $getEmployeeName = function ($employeeId, $keys_ob) {
                         if (empty($employeeId)) {
@@ -2217,7 +2221,7 @@ class InvoiceController extends Controller
                     $f->leftjoin('M_CONDITIONS', 'MCOND_ID', 'M_CONDITIONS.id');
                 },
                 'spk' => function ($f) {
-                    $f->where('CSPK_PIC_AS', 'DRIVER');
+                    $f->whereIn('CSPK_PIC_AS', array_merge(C_SPK::DRIVER_VALUES, C_SPK::OPERATOR_VALUES));
                 },
                 'dlvsj'
             ])
@@ -2316,8 +2320,8 @@ class InvoiceController extends Controller
 
             $spkCollection = collect($RSHeader->spk);
 
-            $getOperator = optional($spkCollection->firstWhere('CSPK_PIC_AS', 'OPERATOR'))->CSPK_PIC_NAME ?? '-';
-            $getDriver = optional($spkCollection->firstWhere('CSPK_PIC_AS', 'DRIVER'))->CSPK_PIC_NAME ?? '-';
+            $getOperator = optional($spkCollection->first(fn($s) => C_SPK::isOperator($s->CSPK_PIC_AS)))->CSPK_PIC_NAME ?? '-';
+            $getDriver = optional($spkCollection->first(fn($s) => C_SPK::isDriver($s->CSPK_PIC_AS)))->CSPK_PIC_NAME ?? '-';
             $getKordinator = optional($spkCollection->firstWhere('CSPK_PIC_AS', 'KOORDINATOR'))->CSPK_PIC_NAME ?? '-';
 
             $getEmployeeName = function ($employeeId) {

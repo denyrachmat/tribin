@@ -236,7 +236,7 @@ class DeliveryController extends Controller
     {
         $RangePrice = NULL;
         $UANG_JALAN = 0;
-        if ($request->CSPK_PIC_AS === 'DRIVER') {
+        if (C_SPK::isDriver($request->CSPK_PIC_AS)) {
             $RangePrice = M_DISTANCE_PRICE::on($this->dedicatedConnection)->select('*')
                 ->where('RANGE2', '>=', $request->CSPK_KM)
                 ->where('BRANCH', Auth::user()->branch)
@@ -1473,7 +1473,7 @@ class DeliveryController extends Controller
 
         $SPK = C_SPK::on($this->dedicatedConnection)->select('CSPK_PIC_NAME')
             ->where('CSPK_REFF_DOC', $DOCNUM)
-            ->where('CSPK_PIC_AS', 'DRIVER')
+            ->whereIn('CSPK_PIC_AS', C_SPK::DRIVER_VALUES)
             ->first();
 
         $affectedRow = T_DLVORDHEAD::on($this->dedicatedConnection)
@@ -1602,7 +1602,7 @@ class DeliveryController extends Controller
 
         # Validasi Driver
         $UANG_JALAN = 0;
-        if ($request->CSPK_PIC_AS === 'DRIVER' || $request->CSPK_PIC_AS === 'SUPIR') {
+        if (C_SPK::isDriver($request->CSPK_PIC_AS)) {
             $RangePrice = M_DISTANCE_PRICE::on($this->dedicatedConnection)->select('*')
                 ->where('RANGE2', '>=', $request->CSPK_KM)
                 ->where('BRANCH', Auth::user()->branch)
@@ -1854,7 +1854,7 @@ class DeliveryController extends Controller
             + $Data->CSPK_UANG_MANDAH + $Data->CSPK_UANG_PENGINAPAN + $Data->CSPK_UANG_PENGAWALAN
             + $Data->CSPK_UANG_LAIN2;
 
-        if ($Data->CSPK_PIC_AS === 'DRIVER') {
+        if (C_SPK::isDriver($Data->CSPK_PIC_AS)) {
             if ($Data->CSPK_SUPPLIER !== 'SPBU') {
                 $resultPurchase = $this->autoPurchaseToSparepart(['QTY' => $Data->CSPK_LITER, 'DOC' => $Data->CSPK_DOCNO]);
             }

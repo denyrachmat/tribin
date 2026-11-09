@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\CompanyGroup;
 use App\Models\M_COND_GROUP;
 use App\Models\M_Condition;
+use App\Models\C_SPK;
 use App\Models\M_ITM;
 use App\Models\M_USAGE;
 use App\Models\T_DLVORDDETA;
@@ -997,8 +998,8 @@ class ReceiveOrderController extends Controller
 
             $row['period_to_fmt'] = \App\Support\Formatter::date($row['TSLODETA_PERIOD_TO'] ?? null);
 
-            $row['driver_name'] = (($row['CSPK_PIC_AS'] ?? '') === 'DRIVER') ? ($row['CSPK_PIC_NAME'] ?? '') : '';
-            $row['operator_name'] = (($row['CSPK_PIC_AS'] ?? '') === 'OPERATOR') ? ($row['CSPK_PIC_NAME'] ?? '') : '';
+            $row['driver_name'] = C_SPK::isDriver($row['CSPK_PIC_AS'] ?? '') ? ($row['CSPK_PIC_NAME'] ?? '') : '';
+            $row['operator_name'] = C_SPK::isOperator($row['CSPK_PIC_AS'] ?? '') ? ($row['CSPK_PIC_NAME'] ?? '') : '';
 
             // Cabang: prefer the branch name, fall back to the raw code so a branch
             // missing from M_BRANCH still shows something rather than a blank cell.

@@ -210,6 +210,35 @@ onMounted(() => {
   }
 });
 
+const snakeKey = (name) =>
+  String(name ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_|_$/g, "");
+
+// Forms arrive as a tree (GENCODE parent/children), so the form a descriptor
+// points at must be searched recursively.
+const findFormById = (list, id) => {
+  for (const f of list || []) {
+    if (f.id === id) return f;
+    const hit = findFormById(f.children, id);
+    if (hit) return hit;
+  }
+  return null;
+};
+
+// A filter criterion may carry a nested descriptor
+// {method:"id", search_by, search_value:"2252"} that must be resolved against
+// the form the user actually filled in - PIC As -> 2252 -> pic_as -> "SUPIR".
+// getHREmployee skips non-scalar values, so an unresolved descriptor silently
+// disables the filter; resolve it to a scalar, or drop it.
+const resolveDescriptor = (d) => {
+  if (!d || typeof d !== "object") return "";
+  if (d.method !== "id") return "";
+  const target = findFormById(listForms.value, parseInt(d.search_value));
+  return target ? valueForm.value[snakeKey(target.name)] ?? "" : "";
+};
+
 const getDataforSelectAPI = async (optApi, searchValue) => {
   loadingAPI.value = true;
   try {
@@ -225,6 +254,19 @@ const getDataforSelectAPI = async (optApi, searchValue) => {
     // descriptor filter is preserved verbatim - getHREmployee skips its nested
     // object value and applies full_name LIKE %typed% (an allowlisted field).
     const payload = { ...(optApi.data || {}) };
+
+    // Resolve every descriptor-valued filter entry to a scalar, dropping the
+    // ones with no selection so an empty PIC As does not send "" and collapse
+    // the whole pool.
+    if (payload.filter) {
+      const resolved = {};
+      for (const [field, criteria] of Object.entries(payload.filter)) {
+        const value = resolveDescriptor(criteria?.value);
+        if (value) resolved[field] = { ...criteria, value };
+      }
+      payload.filter = resolved;
+    }
+
     const typedSearch = String(searchValue ?? "").trim();
     if (typedSearch) {
       payload.filter = {

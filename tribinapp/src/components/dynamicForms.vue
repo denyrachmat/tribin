@@ -220,9 +220,22 @@ const getDataforSelectAPI = async (optApi, searchValue) => {
       ? new URL(optApi.url).pathname
       : optApi.url;
 
+    // Typed search text must reach the backend as a SEPARATE scalar filter, so
+    // the server narrows the pool and not only the browser. The GENCODE
+    // descriptor filter is preserved verbatim - getHREmployee skips its nested
+    // object value and applies full_name LIKE %typed% (an allowlisted field).
+    const payload = { ...(optApi.data || {}) };
+    const typedSearch = String(searchValue ?? "").trim();
+    if (typedSearch) {
+      payload.filter = {
+        ...(payload.filter || {}),
+        full_name: { op: "like", value: typedSearch },
+      };
+    }
+
     const response = await api_web[optApi.method](
       url,
-      optApi.data || {},
+      payload,
       optApi.headers || {}
     );
 
@@ -250,7 +263,7 @@ const filterFn = (val, update, abort, formData) => {
     .toLowerCase();
   const labelKey = "label";
 
-  getDataforSelectAPI(formData.apiOpt)
+  getDataforSelectAPI(formData.apiOpt, val)
     .then((data) => {
       // console.log('data for select API', data)
 

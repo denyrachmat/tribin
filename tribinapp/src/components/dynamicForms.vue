@@ -261,8 +261,19 @@ const getDataforSelectAPI = async (optApi, searchValue) => {
     if (payload.filter) {
       const resolved = {};
       for (const [field, criteria] of Object.entries(payload.filter)) {
-        const value = resolveDescriptor(criteria?.value);
-        if (value) resolved[field] = { ...criteria, value };
+        const value = criteria?.value;
+        const isDescriptor =
+          value && typeof value === "object" && value.method === "id";
+        // Only descriptor-shaped values need resolving. A plain scalar filter
+        // is already valid and must pass through, otherwise the constraint is
+        // dropped silently.
+        if (!isDescriptor) {
+          resolved[field] = criteria;
+          continue;
+        }
+        // Descriptor with nothing selected yet -> no constraint at all.
+        const scalar = resolveDescriptor(value);
+        if (scalar) resolved[field] = { ...criteria, value: scalar };
       }
       payload.filter = resolved;
     }

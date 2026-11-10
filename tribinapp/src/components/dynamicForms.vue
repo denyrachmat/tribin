@@ -248,7 +248,7 @@ const filterFn = (val, update, abort, formData) => {
   const typed = String(val ?? "")
     .trim()
     .toLowerCase();
-  const labelKey = formData.apiOpt.data && formData.apiOpt.data.label;
+  const labelKey = "label";
 
   getDataforSelectAPI(formData.apiOpt)
     .then((data) => {

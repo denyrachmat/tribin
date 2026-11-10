@@ -243,12 +243,12 @@ const getDataforSelectAPI = async (optApi, searchValue) => {
 };
 
 const filterFn = (val, update, abort, formData) => {
-  // console.log('check inside', [val, update, abort, formData])
-  // if (formData.options.length > 0) {
-  //   // already loaded
-  //   update();
-  //   return;
-  // }
+  // Typed query drives a client-side substring match on the option label;
+  // the GENCODE filter descriptor only narrows the pool (e.g. PIC As -> role).
+  const typed = String(val ?? "")
+    .trim()
+    .toLowerCase();
+  const labelKey = formData.apiOpt.data && formData.apiOpt.data.label;
 
   getDataforSelectAPI(formData.apiOpt)
     .then((data) => {
@@ -286,16 +286,28 @@ const filterFn = (val, update, abort, formData) => {
           valForFilter = selectedOption ? selectedOption.value : "";
         }
 
-        if (!valForFilter) {
+        if (!valForFilter && !typed) {
           $q.notify({
             type: "warning",
-            message: `Please input a value for ${filterOpt.field} before filtering.`,
+            message: `Please input a value for ${
+              filterOpt.field ?? formData.name
+            } before filtering.`,
           });
         }
 
-        data = data.filter((item) =>
-          item[filterOpt.search_by].includes(valForFilter)
-        );
+        if (valForFilter) {
+          data = data.filter((item) =>
+            String(item[filterOpt.search_by] ?? "").includes(valForFilter)
+          );
+        }
+
+        if (typed) {
+          data = data.filter((item) =>
+            String(item[labelKey] ?? "")
+              .toLowerCase()
+              .includes(typed)
+          );
+        }
       }
 
       formData.options = data;

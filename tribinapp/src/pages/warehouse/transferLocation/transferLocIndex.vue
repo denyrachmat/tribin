@@ -146,7 +146,7 @@
           v-model="filter"
           placeholder="Search"
           outlined
-          @update:model-value="getItem()"
+          @update:model-value="onFilterChanged"
           debounce="1000"
         >
           <template v-slot:append>
@@ -244,6 +244,21 @@ onMounted(async () => {
   }
 });
 
+const buildItemFilter = (val) =>
+  val
+    ? [
+        {
+          cols: filterCol.value || "MITM_ITMNMREAL",
+          param: "like",
+          value: val,
+        },
+      ]
+    : [];
+
+const onFilterChanged = async () => {
+  await getItem(buildItemFilter(filter.value));
+};
+
 const filterFn = (val, update, abort, fun) => {
   update(async () => {
     if (fun === "loc") {
@@ -255,13 +270,7 @@ const filterFn = (val, update, abort, fun) => {
     }
 
     if (fun === "item") {
-      await getItem([
-        {
-          cols: filterCol.value,
-          param: "like",
-          value: filter.value,
-        },
-      ]);
+      await getItem(buildItemFilter(val));
     }
   });
 };

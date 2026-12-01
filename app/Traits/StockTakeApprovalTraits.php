@@ -173,7 +173,9 @@ trait StockTakeApprovalTraits
                     continue;
                 }
 
-                $id_reff = $this->nextStkBarcode($cg);
+                // Stock take never creates a barcode. The barcode is minted
+                // manually from Incoming Barcode; until then the stock stays in
+                // the unbarcoded pool (id_reff IS NULL).
 
                 // ADJ-OUT removes surplus; ADJ-INC adds deficit. Exactly the
                 // semantics StockInventoryChunkJob used - just gated by approval.
@@ -188,7 +190,7 @@ trait StockTakeApprovalTraits
                     'CITRN_PRCPER' => $r['price'],
                     'CITRN_PRCAMT' => $r['price'] * $qty,
                     'created_by' => $by,
-                    'id_reff' => $id_reff,
+                    'id_reff' => null,
                 ]);
 
                 DB::connection($cg)->table('T_STK_STAGE')->where('id', $r['id'])->update(['STK_STATE' => 1]);
@@ -209,21 +211,5 @@ trait StockTakeApprovalTraits
         $this->approvalLog('STK', $docno, self::APRV_APPROVED, "Posted {$posted} adjustment rows", ['posted' => $posted], $cg, $branch);
 
         return [true, "Stock take {$docno} approved - posted {$posted} adjustment rows."];
-    }
-
-    /**
-     * Current balances of one batch's staged items (for the review screen's
-     * header and for guard checks).
-     */
-    public function nextStkBarcode($cg)
-    {
-        $last = DB::connection($cg)->table('T_RCV_BC_DETAIL')
-            ->whereBetween('created_at', [date('Y-m-d 00:00:00'), date('Y-m-d 23:59:59')])
-            ->orderBy('id', 'desc')
-            ->first();
-
-        return empty($last)
-            ? 'BC' . date('Ymd') . '0001'
-            : 'BC' . date('Ymd') . sprintf('%04d', (int) substr($last->TRCVBC_BCCD, -4) + 1);
     }
 }

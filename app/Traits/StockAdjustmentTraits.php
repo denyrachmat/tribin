@@ -34,7 +34,12 @@ trait StockAdjustmentTraits
 
     /**
      * Stage one or more adjustment rows. $rows: [['item','loc','qty','type','uom','price'], ...]
-     * type: 'INC' (increase stock) | 'OUT' (decrease stock). $note = submitter reason.
+     * type: 'INC' (increase stock) | 'OUT' (decrease stock) | 'COUNT' (counted qty).
+     * $note = submitter reason.
+     *
+     * STK_MODE records how STK_TARGET must be read: INC/OUT store the SIGNED
+     * delta (STK_MODE='DELTA'), COUNT stores the counted qty (STK_MODE='COUNT')
+     * and the delta is computed against live stock at approval time.
      */
     public function stageStockAdjustment(array $rows, $cg = null, $note = null)
     {
@@ -75,14 +80,18 @@ trait StockAdjustmentTraits
             $now = now();
             $stageRows = [];
             foreach ($rows as $r) {
-                $delta = $r['type'] === 'INC' ? abs((float) $r['qty']) : abs((float) $r['qty']) * -1;
+                $isCount = ($r['type'] ?? '') === 'COUNT';
+                $qty = (float) $r['qty'];
+                $delta = $r['type'] === 'INC' ? abs($qty) : abs($qty) * -1;
                 $stageRows[] = [
                     'STK_DOCNO' => $docno,
                     'STK_HEADID' => $head->id,
                     'STK_ITMCD' => $r['item'],
                     'STK_ITMNM' => $r['item_name'] ?? '',
                     'STK_LOC' => $r['loc'],
-                    'STK_TARGET' => $delta, // signed: +increase / -decrease
+                    // DELTA: signed delta. COUNT: counted qty (signed at approval).
+                    'STK_TARGET' => $isCount ? $qty : $delta,
+                    'STK_MODE' => $isCount ? 'COUNT' : 'DELTA',
                     'STK_PRC_BUY' => $r['price'] ?? 0,
                     'STK_UOM' => $r['uom'] ?? '',
                     'STK_BRANCH' => $branch,
@@ -160,9 +169,16 @@ trait StockAdjustmentTraits
 
         return $rows->map(function ($r) use ($cg, $branch) {
             $current = $this->liveStock($cg, $r->STK_ITMCD, $r->STK_LOC, $branch);
+            $mode = ($r->STK_MODE ?? 'DELTA') === 'COUNT' ? 'COUNT' : 'DELTA';
 
-            $delta = (float) $r->STK_TARGET; // signed
-            $after = $current + $delta;
+            if ($mode === 'COUNT') {
+                // STK_TARGET holds the counted qty: delta and result follow from it.
+                $after = (float) $r->STK_TARGET;
+                $delta = $after - $current;
+            } else {
+                $delta = (float) $r->STK_TARGET; // signed
+                $after = $current + $delta;
+            }
 
             return [
                 'id' => $r->id,
@@ -170,6 +186,8 @@ trait StockAdjustmentTraits
                 'item_name' => $r->STK_ITMNM,
                 'loc' => $r->STK_LOC,
                 'uom' => $r->STK_UOM,
+                'mode' => $mode,
+                'counted' => $mode === 'COUNT' ? (float) $r->STK_TARGET : null,
                 'current' => $current,
                 'delta' => $delta, // signed: +inc / -dec
                 'after' => $after,
@@ -256,7 +274,9 @@ trait StockAdjustmentTraits
                     continue;
                 }
 
-                $id_reff = $this->nextStkBarcode($cg);
+                // Adjustments never create a barcode either - same rule as
+                // stock take: id_reff stays NULL until the user barcodes the
+                // stock from Incoming Barcode.
 
                 C_ITRN::on($cg)->create([
                     'CITRN_BRANCH' => $branch,
@@ -269,7 +289,7 @@ trait StockAdjustmentTraits
                     'CITRN_PRCPER' => (float) ($r['price'] ?? 0),
                     'CITRN_PRCAMT' => (float) ($r['price'] ?? 0) * $delta,
                     'created_by' => $by,
-                    'id_reff' => $id_reff,
+                    'id_reff' => null,
                 ]);
 
                 DB::connection($cg)->table('T_STK_STAGE')->where('id', $r['id'])->update(['STK_STATE' => 1]);

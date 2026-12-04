@@ -9,11 +9,13 @@ use App\Models\C_SPK;
 use App\Models\COMPANY_BRANCH;
 use App\Models\CompanyGroup;
 use App\Models\M_BRANCH;
+use App\Models\M_TAX;
 use App\Models\M_DISTANCE_PRICE;
 use App\Models\M_SUP;
 use App\Models\T_DLVACCESSORY;
 use App\Models\T_DLVORDDETA;
 use App\Models\T_DLVORDHEAD;
+use App\Models\T_DLVPAYDETA;
 use App\Models\T_PCHORDDETA;
 use App\Models\T_PCHORDHEAD;
 use App\Models\T_QUOHEAD;
@@ -48,9 +50,9 @@ class DeliveryController extends Controller
     {
         date_default_timezone_set('Asia/Jakarta');
 
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
-        }
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
         $this->fpdf = new Fpdf;
     }
 
@@ -330,6 +332,31 @@ class DeliveryController extends Controller
 
         $LastLine = empty($checkLine) ? 0 : $checkLine->TDLVORD_LINE;
 
+        # Rental extension (t_e50f23bf): a DO raised for a renewal SO -- the SO
+        # number carries the -NNN suffix ReceiveOrderController::saveAPI() mints
+        # -- extends the ORIGINAL delivery instead of minting a plain number. It
+        # becomes <base>/<n> under the base DO whose lines already went out, and
+        # keeps the fresh invoice number generated above so every period is
+        # invoiced on its own number instead of inheriting the base one.
+        # Resolved BEFORE the gencode below, so a renewal does not burn a plain
+        # DO number and leave a permanent gap in the series.
+        $renewal = null;
+        if ($this->isRenewalSlocd($request->TDLVORDDETA_SLOCD ?? '')) {
+            $renewal = $this->renewalChildDoc($connection, $request->TDLVORDDETA_SLOCD);
+        }
+
+        // The customer is copied into every head of the family, so it must be the
+        // one the renewal SO belongs to. A renewal hangs off the ORIGINAL DO, and
+        // a child carrying a different customer silently re-attributes stock that
+        // already left under the parent's name (SP-26-0915/1, SP-26-0918/1).
+        if (!empty($renewal) && trim((string) $request->TDLVORD_CUSCD) !== trim((string) $renewal['cus'])) {
+            return response()->json([
+                'TDLVORD_CUSCD' => [
+                    'Customer must match the base delivery ' . $renewal['base'] . ' (' . $renewal['cus'] . ').',
+                ],
+            ], 422);
+        }
+
         if ((empty($request->TDLVORD_INVCD) && $request->typeOutgoing == 1) || (!empty($request->TDLVORD_INVCD) && $request->typeOutgoing == 2 || (empty($request->TDLVORD_INVCD) && $request->typeOutgoing == 3))) {
             $quotationHeader = [];
             $newQuotationCode = '';
@@ -368,12 +395,16 @@ class DeliveryController extends Controller
                 $newInvoiceCode = $this->getGencodeData('inv', $connection, true)->getData(true)['data'] ?? null;
             }
 
-            $newQuotationCode = $this->getGencodeData('do', $connection, true)->getData(true)['data'] ?? null;
+            $newQuotationCode = empty($renewal)
+                ? ($this->getGencodeData('do', $connection, true)->getData(true)['data'] ?? null)
+                : $renewal['doc'];
         } else {
             $newQuotationCode = $request->TDLVORD_DLVCD;
             $newInvoiceCode = $request->TDLVORD_INVCD;
 
-            $this->delete(base64_encode($newQuotationCode), false);
+            // Editing an existing outgoing rebuilds its own rows: no selection
+            // guard and no confirmation guard here, the document is not gone.
+            $this->delete(base64_encode($newQuotationCode), false, false);
         }
 
         $quotationHeader = [
@@ -384,7 +415,7 @@ class DeliveryController extends Controller
             'TDLVORD_REMARK' => $request->TDLVORD_REMARK,
             'TDLVORD_INVCD' => $newInvoiceCode,
             'TDLVORD_BRANCH' => Auth::user()->branch,
-            'TDLVOR_ISSPLITSJ' => $request->splitSJ,
+            'TDLVOR_ISSPLITSJ' => !empty($renewal) ? 1 : $request->splitSJ,
             'TDLVORD_TYPE' => $request->typeOutgoing
         ];
 
@@ -406,7 +437,12 @@ class DeliveryController extends Controller
             $idAuto = 1;
             $idAutoIDX = 0;
             foreach ($request->SO_DET as $keySODet => $valueSODetHeader) {
-                $quotationHeader['TDLVORD_DLVCD'] = $newQuotationCode . "/{$idAuto}";
+                // A renewal already carries its own /n suffix from
+                // renewalChildDoc(); appending another yields SP-26-0209/1/1 and
+                // the family lookups that split on the first "/" then miss it.
+                $quotationHeader['TDLVORD_DLVCD'] = empty($renewal)
+                    ? $newQuotationCode . "/{$idAuto}"
+                    : $newQuotationCode;
                 $dataDLVHead[$idAutoIDX]['HEAD'] = T_DLVORDHEAD::on($connection)->updateOrCreate([
                     'TDLVORD_DLVCD' => $newQuotationCode
                 ], $quotationHeader);
@@ -461,52 +497,267 @@ class DeliveryController extends Controller
         ];
     }
 
-    public function delete($id, $reverseStock = true)
+    /**
+     * The multiple-SO / split-SJ family of $docNo, with everything the delete
+     * dialog and the delete guards need. One entry per T_DLVORDHEAD row.
+     *
+     * Children and payment-account names are resolved in PHP from the family
+     * rows already loaded: no GROUP_CONCAT (three families exceed 1024 bytes)
+     * and no extra query per document.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    private function deliveryFamily($docNo)
     {
-        $headers = T_DLVORDHEAD::on($this->dedicatedConnection)
+        $conn = $this->dedicatedConnection;
+
+        // A child number resolves to its family through the base document:
+        // the CASE below compares against the base, so `SP-25-0042/1` must be
+        // looked up as `SP-25-0042`. Type 4/5 documents never carry a slash.
+        $base = explode('/', $docNo)[0];
+
+        $headers = T_DLVORDHEAD::on($conn)
             ->where(DB::raw("
                 CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
                     THEN TDLVORD_DLVCD
                     ELSE substring_index(TDLVORD_DLVCD, '/', 1)
-                END"), base64_decode($id))
+                END"), $base)
+            ->orderBy('TDLVORD_DLVCD')
             ->get();
 
         if ($headers->isEmpty()) {
+            return [];
+        }
+
+        $names = $headers->pluck('TDLVORD_DLVCD')->all();
+        $bases = array_values(array_unique(array_map(function ($d) {
+            return explode('/', $d)[0];
+        }, $names)));
+
+        // T_DLVPAYDETA is keyed by the base SO/SJ number, never by the split
+        // suffix, so a child inherits the base document's payment accounts.
+        $payments = [];
+        $payRows = T_DLVPAYDETA::on($conn)
+            ->join('branch_payment_accounts', 'branch_payment_accounts.id', 'TDLVPAYDETA_IDPAY')
+            ->whereIn(DB::raw("SUBSTRING_INDEX(TDLVPAYDETA_DLVCD, '/', 1)"), $bases)
+            ->get(['TDLVPAYDETA_DLVCD', 'branch_payment_accounts.bank_name']);
+
+        foreach ($payRows as $row) {
+            $base = explode('/', $row->TDLVPAYDETA_DLVCD)[0];
+            $payments[$base][$row->bank_name] = true;
+        }
+
+        $family = [];
+        foreach ($headers as $header) {
+            $doc = $header->TDLVORD_DLVCD;
+
+            $children = [];
+            if (strpos($doc, '/') === false) {
+                foreach ($names as $name) {
+                    if (strpos($name, $doc . '/') === 0) {
+                        $children[] = $name;
+                    }
+                }
+            }
+
+            $family[] = [
+                'TDLVORD_DLVCD' => $doc,
+                'TDLVORD_ISSUDT' => $header->TDLVORD_ISSUDT,
+                'TDLVORD_INVCD' => $header->TDLVORD_INVCD,
+                'TDLVORD_REC_NO' => $header->TDLVORD_REC_NO,
+                // NULL and '' both mean "not confirmed"; only a real receipt is.
+                'confirmed' => trim((string) $header->TDLVORD_REC_NO) !== '',
+                'children' => $children,
+                'banks' => array_keys($payments[explode('/', $doc)[0]] ?? []),
+            ];
+        }
+
+        return $family;
+    }
+
+    private function deleteRejected(array $messages)
+    {
+        return response()->json([
+            'message' => implode(' ', $messages),
+            'errors' => ['docs' => $messages],
+        ], 422);
+    }
+
+    /**
+     * Family members for the "which SO do you want to delete?" dialog.
+     * Read-only: the dialog must show why a row cannot be picked, and the
+     * delete endpoint re-checks every rule server-side.
+     */
+    function familyDocs($id)
+    {
+        $docNo = base64_decode($id);
+        $family = $this->deliveryFamily($docNo);
+
+        if (empty($family)) {
             return response()->json(['msg' => 'Header not found'], 404);
         }
 
-        $dlvcds = $headers->pluck('TDLVORD_DLVCD');
+        $warnings = [];
+        $rows = [];
 
-        if ($reverseStock) {
-            C_ITRN::on($this->dedicatedConnection)
-                ->where('CITRN_BRANCH', Auth::user()->branch)
-                ->where(function ($q) use ($dlvcds) {
-                    $q->whereIn('CITRN_DOCNO', $dlvcds)
-                        ->orWhereIn(DB::raw("SUBSTRING_INDEX(CITRN_DOCNO, '/', 1)"), $dlvcds);
-                })
-                ->delete();
+        foreach ($family as $row) {
+            $banks = implode(', ', $row['banks']);
+
+            if ($row['confirmed']) {
+                $canDelete = false;
+                $reason = 'Sudah dikonfirmasi (kwitansi ' . $row['TDLVORD_REC_NO'] . ')';
+            } elseif (!empty($row['children'])) {
+                $canDelete = false;
+                $reason = 'Induk — masih punya ' . count($row['children']) . ' anak';
+            } else {
+                $canDelete = true;
+                $reason = 'Belum dikonfirmasi';
+            }
+
+            if ($canDelete && $banks !== '') {
+                $warnings[] = ['doc' => $row['TDLVORD_DLVCD'], 'banks' => $row['banks']];
+            }
+
+            $rows[] = [
+                'TDLVORD_DLVCD' => $row['TDLVORD_DLVCD'],
+                'TDLVORD_ISSUDT' => $row['TDLVORD_ISSUDT'],
+                'TDLVORD_INVCD' => $row['TDLVORD_INVCD'],
+                'TDLVORD_REC_NO' => $row['TDLVORD_REC_NO'],
+                'banks' => $row['banks'],
+                'children' => $row['children'],
+                'can_delete' => $canDelete,
+                'reason' => $reason,
+            ];
         }
 
-        $det = T_DLVORDDETA::on($this->dedicatedConnection)
-            ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
-            ->whereIn('TDLVORDDETA_DLVCD', $dlvcds)
-            ->delete();
+        return ['data' => $rows, 'warnings' => $warnings];
+    }
 
-        T_DLVACCESSORY::on($this->dedicatedConnection)
-            ->whereIn('TDLVACCESSORY_DLVCD', $dlvcds)
-            ->delete();
+    /**
+     * Delete whole family by default; delete only the documents named in the
+     * optional `docs` array when the caller picked them explicitly.
+     *
+     * Confirmed documents (TDLVORD_REC_NO filled) and parents whose children
+     * would survive are refused before any row is touched. Everything is
+     * re-checked against the database: `docs` from the client is only a
+     * selection, never a permission.
+     */
+    public function delete($id, $reverseStock = true, $guard = true)
+    {
+        $docNo = base64_decode($id);
+        $family = $this->deliveryFamily($docNo);
 
-        $head = T_DLVORDHEAD::on($this->dedicatedConnection)
-            ->where('TDLVORD_BRANCH', Auth::user()->branch)
-            ->whereIn('TDLVORD_DLVCD', $dlvcds)
-            ->delete();
+        if (empty($family)) {
+            return response()->json(['msg' => 'Header not found'], 404);
+        }
+
+        $byDoc = [];
+        foreach ($family as $row) {
+            $byDoc[$row['TDLVORD_DLVCD']] = $row;
+        }
+
+        $all = array_keys($byDoc);
+        $requested = $guard ? request()->input('docs') : null;
+
+        if ($requested === null) {
+            $targets = $all;   // no selection: keep the old whole-family behaviour
+        } else {
+            if (!is_array($requested)) {
+                $requested = [$requested];
+            }
+
+            $requested = array_values(array_unique(array_filter(
+                array_map(function ($d) {
+                    return trim((string) $d);
+                }, $requested),
+                function ($d) {
+                    return $d !== '';
+                }
+            )));
+
+            if (empty($requested)) {
+                return $this->deleteRejected(['Pilih minimal satu dokumen yang akan dihapus.']);
+            }
+
+            $unknown = array_values(array_diff($requested, $all));
+            if (!empty($unknown)) {
+                return $this->deleteRejected([
+                    'Dokumen berikut bukan bagian dari ' . $docNo . ': ' . implode(', ', $unknown) . '. Tidak ada yang dihapus.'
+                ]);
+            }
+
+            $targets = $requested;
+        }
+
+        $errors = [];
+
+        foreach ($targets as $doc) {
+            if ($byDoc[$doc]['confirmed']) {
+                $errors[] = $doc . ' sudah dikonfirmasi (kwitansi ' . $byDoc[$doc]['TDLVORD_REC_NO']
+                    . '). Batalkan konfirmasi dulu di Outgoing Confirmation.';
+            }
+        }
+
+        // A parent may only go together with its children: deleting it alone
+        // would orphan documents that point at it with a `/N` suffix.
+        $survivors = array_values(array_diff($all, $targets));
+        foreach ($targets as $doc) {
+            $orphaned = array_values(array_intersect($byDoc[$doc]['children'], $survivors));
+            if (!empty($orphaned)) {
+                $errors[] = $doc . ' masih punya DO anak (' . implode(', ', $orphaned)
+                    . '). Hapus atau pilih anaknya bersama induk.';
+            }
+        }
+
+        if (!empty($errors)) {
+            return $this->deleteRejected($errors);
+        }
+
+        // Documents that only have a destination bank account but no receipt
+        // are still deletable; the caller is warned so it can confirm twice.
+        $warnings = [];
+        foreach ($targets as $doc) {
+            if (!$byDoc[$doc]['confirmed'] && !empty($byDoc[$doc]['banks'])) {
+                $warnings[] = ['doc' => $doc, 'banks' => $byDoc[$doc]['banks']];
+            }
+        }
+
+        $conn = $this->dedicatedConnection;
+        $counts = DB::connection($conn)->transaction(function () use ($conn, $targets, $reverseStock) {
+            $counts = ['itrn' => 0, 'det' => 0, 'acc' => 0, 'head' => 0];
+
+            if ($reverseStock) {
+                $counts['itrn'] = C_ITRN::on($conn)
+                    ->where('CITRN_BRANCH', Auth::user()->branch)
+                    ->where(function ($q) use ($targets) {
+                        $q->whereIn('CITRN_DOCNO', $targets)
+                            ->orWhereIn(DB::raw("SUBSTRING_INDEX(CITRN_DOCNO, '/', 1)"), $targets);
+                    })
+                    ->delete();
+            }
+
+            $counts['det'] = T_DLVORDDETA::on($conn)
+                ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+                ->whereIn('TDLVORDDETA_DLVCD', $targets)
+                ->delete();
+
+            $counts['acc'] = T_DLVACCESSORY::on($conn)
+                ->whereIn('TDLVACCESSORY_DLVCD', $targets)
+                ->delete();
+
+            $counts['head'] = T_DLVORDHEAD::on($conn)
+                ->where('TDLVORD_BRANCH', Auth::user()->branch)
+                ->whereIn('TDLVORD_DLVCD', $targets)
+                ->delete();
+
+            return $counts;
+        });
 
         return [
             'msg' => 'OK',
-            'data' => [
-                'head' => $head,
-                'det' => $det
-            ],
+            'data' => $counts,
+            'deleted' => $targets,
+            'warnings' => $warnings,
         ];
     }
 
@@ -555,6 +806,9 @@ class DeliveryController extends Controller
             ->get();
 
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
 
         return [
             'data' => $OrderDetail,
@@ -633,23 +887,97 @@ class DeliveryController extends Controller
         $RSSub = T_DLVORDDETA::on($this->dedicatedConnection)
             ->select(
                 DB::raw("NULLIF(TDLVORDDETA_ITMCD_ACT, '') as TDLVORDDETA_ITMCD_ACT"),
+                'TDLVORDDETA_ITMCD',
                 'TDLVORDDETA_DLVCD',
                 'TDLVORDDETA_BRANCH',
                 DB::raw('SUM(TDLVORDDETA_ITMQT) TDLVORDDETA_ITMQT'),
                 DB::raw('MAX(TDLVORDDETA_SLOCD) TDLVORDDETA_SLOCD')
             )
             ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
-            ->groupBy('TDLVORDDETA_ITMCD_ACT', 'TDLVORDDETA_DLVCD', 'TDLVORDDETA_BRANCH');
+            ->groupBy('TDLVORDDETA_ITMCD_ACT', 'TDLVORDDETA_ITMCD', 'TDLVORDDETA_DLVCD', 'TDLVORDDETA_BRANCH');
+
+        // Family = documents sharing the same base number (SP-xx-nnnn) before the
+        // first '/'. One row for the whole family only when the children are the
+        // same delivery: one invoice AND one product. More than one invoice is a
+        // perpanjangan (each child is a separate delivery), and more than one
+        // product means summing the qty would mix unrelated items -- both keep one
+        // row per child. A single head is always one row, however many items it has.
+        // Classification counts EVERY head of the family, recorded or not. Scoping
+        // it to unrecorded heads hid already-delivered perpanjangan children and
+        // made them look like a 1-invoice split (broken SP-25-0042 / SP-26-1022).
+        $RSFamily = T_DLVORDHEAD::on($this->dedicatedConnection)
+            ->select(
+                DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1) AS TDLVORD_BASE"),
+                DB::raw('COUNT(DISTINCT TDLVORD_INVCD) AS NINV'),
+                DB::raw('COUNT(DISTINCT TDLVORD_DLVCD) AS NHEAD'),
+                DB::raw('COUNT(DISTINCT TDLVORDDETA_ITMCD) AS NITM')
+            )
+            ->leftJoin('T_DLVORDDETA', function ($join) {
+                $join->on('TDLVORDDETA_DLVCD', '=', 'T_DLVORDHEAD.TDLVORD_DLVCD')
+                    ->on('TDLVORDDETA_BRANCH', '=', 'T_DLVORDHEAD.TDLVORD_BRANCH')
+                    ->whereNull(DB::raw("NULLIF(TDLVORDDETA_ITMCD_ACT, '')"));
+            })
+            ->where('TDLVORD_BRANCH', Auth::user()->branch)
+            ->whereIn('TDLVORD_TYPE', [1, 2, 3])
+            ->groupBy(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"));
+
+        // SO number, two sources. V3 is the strict one: the SO recorded on that
+        // exact document. V4 is the family fallback: when a family collapses onto
+        // a base number that has no head of its own, no exact row exists, so take
+        // the smallest SO of its members. V3 wins because a perpanjangan child
+        // owns a different SO than its siblings and must show its own.
+        $RSSloc = T_DLVORDDETA::on($this->dedicatedConnection)
+            ->select('TDLVORDDETA_DLVCD', 'TDLVORDDETA_BRANCH', DB::raw('MAX(TDLVORDDETA_SLOCD) AS TDLVORD_SLOC'))
+            ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+            ->groupBy('TDLVORDDETA_DLVCD', 'TDLVORDDETA_BRANCH');
+
+        $RSSlocBase = T_DLVORDDETA::on($this->dedicatedConnection)
+            ->select(
+                DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS TDLVORD_BASE"),
+                'TDLVORDDETA_BRANCH',
+                DB::raw('MIN(TDLVORDDETA_SLOCD) AS TDLVORD_SLOC')
+            )
+            ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+            ->groupBy(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), 'TDLVORDDETA_BRANCH');
+
+        // Same condition three times: the collapsed form of the document number,
+        // of the SLOC and of the item must all agree on which rows merge.
+        $isCollapsed = "(" . "IFNULL(V2.NHEAD, 1) <= 1 OR (IFNULL(V2.NINV, 1) <= 1 AND IFNULL(V2.NITM, 1) <= 1)" . ")";
+
+        $docKey = DB::raw("CASE WHEN $isCollapsed
+                    THEN SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)
+                    ELSE TDLVORD_DLVCD
+                END");
+
+        // SLOC only separates rows for a perpanjangan, where each child is its own
+        // delivery. In a split-SJ family the children are one delivery, so their
+        // SLOC strings must collapse -- otherwise the merged row reappears once per
+        // SLOC and the duplicate comes back from a different column.
+        $slocKey = DB::raw("CASE WHEN $isCollapsed
+                    THEN ''
+                    ELSE TDLVORDDETA_SLOCD
+                END");
+
+        // Item only separates rows when the family is REALLY several deliveries of
+        // different products (perpanjangan). A split-SJ family whose children carry
+        // one product must collapse here too, otherwise the merged row reappears
+        // once per item. The unit serial (ITMCD_ACT) is never a divider: three units
+        // of one genset share one ITMCD, so it must not split them.
+        $itemKey = DB::raw("CASE WHEN IFNULL(V2.NHEAD, 1) > 1 AND IFNULL(V2.NITM, 1) > 1
+                    THEN TDLVORDDETA_ITMCD
+                    ELSE ''
+                END");
 
         $RSTemp = T_DLVORDHEAD::on($this->dedicatedConnection)->select([
-            DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
-                    THEN TDLVORD_DLVCD
-                    ELSE substring_index(TDLVORD_DLVCD, '/', 1)
-                END AS TDLVORD_DLVCD "),
+            DB::raw("CASE WHEN $isCollapsed
+                    THEN SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)
+                    ELSE TDLVORD_DLVCD
+                END AS TDLVORD_DLVCD"),
             "TDLVORD_CUSCD",
             DB::raw("MAX(TDLVORD_ISSUDT) AS TDLVORD_ISSUDT"),
             "MCUS_CUSNM",
-            'TDLVORDDETA_SLOCD',
+            DB::raw('MAX(TDLVORDDETA_SLOCD) AS TDLVORDDETA_SLOCD'),
+            DB::raw('MIN(IFNULL(V3.TDLVORD_SLOC, V4.TDLVORD_SLOC)) AS TDLVORD_SLOC'),
             'TDLVORD_REMARK',
             'TDLVORD_INVCD',
             DB::raw('SUM(TDLVORDDETA_ITMQT) AS SUMDETQT'),
@@ -659,27 +987,32 @@ class DeliveryController extends Controller
                 $join->on("TDLVORD_CUSCD", "=", "MCUS_CUSCD")
                     ->on('TDLVORD_BRANCH', '=', 'MCUS_BRANCH');
             })
+            ->leftJoinSub($RSFamily, 'V2', function ($join) {
+                $join->on(DB::raw("SUBSTRING_INDEX(T_DLVORDHEAD.TDLVORD_DLVCD, '/', 1)"), '=', DB::raw('V2.TDLVORD_BASE'));
+            })
             ->leftJoinSub($RSSub, 'V1', function ($join) {
-                $join->on(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
-                    THEN TDLVORD_DLVCD
-                    ELSE substring_index(TDLVORD_DLVCD, '/', 1)
-                END"), '=', DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"))
+                $join->on('TDLVORD_DLVCD', '=', 'TDLVORDDETA_DLVCD')
                     ->on('TDLVORD_BRANCH', '=', 'TDLVORDDETA_BRANCH')
                     ->whereNull(DB::raw("NULLIF(TDLVORDDETA_ITMCD_ACT, '')"));
+            })
+            ->leftJoinSub($RSSloc, 'V3', function ($join) {
+                $join->on('TDLVORD_DLVCD', '=', 'V3.TDLVORDDETA_DLVCD')
+                    ->on('TDLVORD_BRANCH', '=', 'V3.TDLVORDDETA_BRANCH');
+            })
+            ->leftJoinSub($RSSlocBase, 'V4', function ($join) {
+                $join->on(DB::raw("SUBSTRING_INDEX(T_DLVORDHEAD.TDLVORD_DLVCD, '/', 1)"), '=', DB::raw('V4.TDLVORD_BASE'))
+                    ->on('TDLVORD_BRANCH', '=', 'V4.TDLVORDDETA_BRANCH');
             })
             ->where('TDLVORD_BRANCH', Auth::user()->branch)
             ->whereNull('TDLVORD_REC_NO')
             ->whereIn('TDLVORD_TYPE', [1, 2, 3])
             ->orderBy(DB::raw('MAX(T_DLVORDHEAD.created_at)'), 'desc')
             ->groupBy(
-                DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
-                    THEN TDLVORD_DLVCD
-                    ELSE substring_index(TDLVORD_DLVCD, '/', 1)
-                END"),
-                'TDLVORDDETA_ITMCD_ACT',
+                $docKey,
+                $itemKey,
                 "TDLVORD_CUSCD",
                 "MCUS_CUSNM",
-                'TDLVORDDETA_SLOCD',
+                $slocKey,
                 'TDLVORD_REMARK',
                 'TDLVORD_INVCD',
                 'TDLVOR_ISSPLITSJ'
@@ -801,6 +1134,9 @@ class DeliveryController extends Controller
     function toPDF(Request $request)
     {
         $doc = base64_decode($request->id);
+        // Tax policy comes from the active connection, never from the request.
+        $ppnEnabled = CompanyGroup::ppnEnabled($this->dedicatedConnection);
+        $ppnLabel = M_TAX::ppnLabel();
         $RSHeader = T_DLVORDHEAD::on($this->dedicatedConnection)->select('TDLVORD_ISSUDT', 'MCUS_CUSNM', 'MCUS_ADDR1', 'TDLVORD_REMARK', 'MCUS_TELNO', 'TDLVORD_INVCD', 'TDLVORD_LINE')
             ->leftJoin('M_CUS', function ($join) {
                 $join->on('TDLVORD_CUSCD', '=', 'MCUS_CUSCD')->on('TDLVORD_BRANCH', '=', 'MCUS_BRANCH');
@@ -808,7 +1144,7 @@ class DeliveryController extends Controller
             ->where("TDLVORD_DLVCD", $doc)
             ->where('TDLVORD_BRANCH', Auth::user()->branch)
             ->first();
-        $DOIssuDate = date_format(date_create($RSHeader->TDLVORD_ISSUDT), 'd-M-Y');
+        $DOIssuDate = \App\Support\Formatter::date($RSHeader->TDLVORD_ISSUDT ?? null, 'd-M-Y');
         $branchPaymentAccount = BranchPaymentAccount::on($this->dedicatedConnection)
             ->where('BRANCH', Auth::user()->branch)
             ->whereNull('deleted_at')
@@ -1026,8 +1362,8 @@ class DeliveryController extends Controller
                     ->where('TSLODETA_BRANCH', Auth::user()->branch)
                     ->first();
                 $HargaSewa = ($Usage->TSLODETA_PRC * $r->TDLVORDDETA_ITMQT) + $Usage->TSLODETA_OPRPRC + $Usage->TSLODETA_MOBDEMOB;
-                $PeriodFrom = date_format(date_create($Usage->TSLODETA_PERIOD_FR), 'd-M-Y');
-                $PeriodTo = date_format(date_create($Usage->TSLODETA_PERIOD_TO), 'd-M-Y');
+                $PeriodFrom = \App\Support\Formatter::date($Usage->TSLODETA_PERIOD_FR ?? null, 'd-M-Y');
+                $PeriodTo = \App\Support\Formatter::date($Usage->TSLODETA_PERIOD_TO ?? null, 'd-M-Y');
                 $this->fpdf->SetXY(6, $Yfocus);
                 $this->fpdf->Cell(30, 10, $r->MITM_BRAND, 1, 0, 'C');
                 $this->fpdf->Cell(45, 10, '', 1, 0, 'C');
@@ -1064,12 +1400,12 @@ class DeliveryController extends Controller
 
             $Yfocus += 5;
             $this->fpdf->SetXY(7, $Yfocus);
-            if (in_array($this->dedicatedConnection, ['connect_jos_retail', 'connect_jos_service'])) {
+            if ($ppnEnabled) {
+                $PPNAmount = $totalHargaSewa * M_TAX::ppnRate();
+                $this->fpdf->Cell(50, 5, $ppnLabel, 0, 0, 'L');
+            } else {
                 $PPNAmount = 0;
                 $this->fpdf->Cell(50, 5, 'PPN 0%', 0, 0, 'L');
-            } else {
-                $PPNAmount = $totalHargaSewa * 11 / 100;
-                $this->fpdf->Cell(50, 5, 'PPN 11%', 0, 0, 'L');
             }
 
             $this->fpdf->Cell(3, 5, ':', 0, 0, 'L');
@@ -1147,15 +1483,15 @@ class DeliveryController extends Controller
                     ->where('TSLODETA_BRANCH', Auth::user()->branch)
                     ->first();
                 $HargaSewa = ($Usage->TSLODETA_PRC * $r->TDLVORDDETA_ITMQT) + $Usage->TSLODETA_OPRPRC + $Usage->TSLODETA_MOBDEMOB;
-                $PeriodFrom = date_format(date_create($Usage->TSLODETA_PERIOD_FR), 'd-M-Y');
-                $PeriodTo = date_format(date_create($Usage->TSLODETA_PERIOD_TO), 'd-M-Y');
+                $PeriodFrom = \App\Support\Formatter::date($Usage->TSLODETA_PERIOD_FR ?? null, 'd-M-Y');
+                $PeriodTo = \App\Support\Formatter::date($Usage->TSLODETA_PERIOD_TO ?? null, 'd-M-Y');
                 $totalHargaSewa += $HargaSewa;
-                $DOIssuDate = date_format(date_create($RSHeader->TDLVORD_ISSUDT), 'd-M-Y');
+                $DOIssuDate = \App\Support\Formatter::date($RSHeader->TDLVORD_ISSUDT ?? null, 'd-M-Y');
             }
-            if (in_array($this->dedicatedConnection, ['connect_jos_retail', 'connect_jos_service'])) {
-                $PPNAmount = 0;
+            if ($ppnEnabled) {
+                $PPNAmount = $totalHargaSewa * M_TAX::ppnRate();
             } else {
-                $PPNAmount = $totalHargaSewa * 11 / 100;
+                $PPNAmount = 0;
             }
             $terbilang = ucwords(rtrim($this->numberToSentence($PPNAmount + $totalHargaSewa)));
             $this->fpdf->AddPage("P", 'A4');
@@ -1205,10 +1541,10 @@ class DeliveryController extends Controller
             $Yfocus += 5;
             $this->fpdf->SetXY(10, $Yfocus);
             $this->fpdf->Cell(50, 5, '', 0, 0, 'L');
-            if (in_array($this->dedicatedConnection, ['connect_jos_retail', 'connect_jos_service'])) {
-                $this->fpdf->Cell(40, 5, ' PPN 0%', 0, 0, 'L');
+            if ($ppnEnabled) {
+                $this->fpdf->Cell(40, 5, ' ' . $ppnLabel, 0, 0, 'L');
             } else {
-                $this->fpdf->Cell(40, 5, ' PPN 11%', 0, 0, 'L');
+                $this->fpdf->Cell(40, 5, ' PPN 0%', 0, 0, 'L');
             }
             $this->fpdf->Cell(10, 5, ' : Rp. ', 0, 0, 'L');
             $this->fpdf->Cell(40, 5, number_format($PPNAmount), 0, 0, 'R');
@@ -1255,7 +1591,7 @@ class DeliveryController extends Controller
             ->where("TDLVORD_DLVCD", $doc)
             ->where('TDLVORD_BRANCH', Auth::user()->branch)
             ->first();
-        $DOIssuDate = date_format(date_create($RSHeader->TDLVORD_ISSUDT), 'd-M-Y');
+        $DOIssuDate = \App\Support\Formatter::date($RSHeader->TDLVORD_ISSUDT ?? null, 'd-M-Y');
         $branchPaymentAccount = BranchPaymentAccount::on($this->dedicatedConnection)
             ->where('BRANCH', Auth::user()->branch)
             ->whereNull('deleted_at')
@@ -1293,7 +1629,8 @@ class DeliveryController extends Controller
             'payment_acc' => $branchPaymentAccount,
             'branch' => $Branch,
             'company' => $Company,
-            'det' => $RSDetail
+            'det' => $RSDetail,
+            'ppnLabel' => \App\Models\M_TAX::ppnLabel()
         ]);
     }
 
@@ -1449,9 +1786,15 @@ class DeliveryController extends Controller
             $data = $data->get();
         }
 
-        $data->transform(function ($item) {
-            $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
-            $item->created_at_formatted = date_format(date_create($item->created_at), 'd-M-Y H:i:s');
+        // Hoisted out of the transform closure (t_6528f016): a redirect cannot
+        // be returned from inside it, and it must not be dereferenced at all.
+        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
+
+        $data->transform(function ($item) use ($activeRole) {
+            $item->created_at_formatted = \App\Support\Formatter::date($item->created_at ?? null, 'd-M-Y H:i:s');
             $item->is_allowed_approve_spk = $activeRole['code'] == 'ga_manager' || $activeRole['code'] == 'ga_spv' || $activeRole['code'] == 'root';
             return $item;
         });
@@ -2086,6 +2429,9 @@ class DeliveryController extends Controller
     function submitSPK(Request $request)
     {
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         $ColumnFocusName = '';
         $ColumnFocusTime = '';
         switch ($activeRole['code']) {
@@ -2195,6 +2541,9 @@ class DeliveryController extends Controller
         $currentDBName = DB::getDatabaseName();
 
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         $SPK = C_SPK::on($this->dedicatedConnection)->selectRaw('C_SPK.*, A.name AS USER_PIC_NAME')
             ->leftJoin($currentDBName . '.users AS A', 'C_SPK.CSPK_PIC_NAME', '=', 'A.nick_name')
             ->whereNotNull('submitted_at');
@@ -2245,6 +2594,9 @@ class DeliveryController extends Controller
     public function approveSPK(Request $request)
     {
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         $ColumnFocusName = '';
         $ColumnFocusTime = '';
         switch ($activeRole['code']) {
@@ -2346,10 +2698,31 @@ class DeliveryController extends Controller
             ->where('CITRN_BRANCH', Auth::user()->branch)
             ->groupBy('CITRN_DOCNO', 'CITRN_BRANCH');
 
+        // SO of the family base. The join below only keeps detail rows without a
+        // serial, so the parent of a split family (all units serialised) is absent
+        // from it -- without this subquery the row showed a child's -NNN extension
+        // SO instead of the SO the whole family belongs to.
+        $RSSloc = T_DLVORDDETA::on($this->dedicatedConnection)
+            ->select(
+                DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS TDLVORD_BASE"),
+                DB::raw('TDLVORDDETA_BRANCH AS TDLVORD_BASE_BRANCH'),
+                DB::raw('MIN(TDLVORDDETA_SLOCD) AS TDLVORD_SLOC')
+            )
+            ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+            ->groupBy(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), 'TDLVORDDETA_BRANCH');
+
         $Data = T_DLVORDHEAD::on($this->dedicatedConnection)
             ->select(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1) as TDLVORD_DLVCD"), 'TDLVORD_BRANCH', 'MCUS_CUSNM', DB::raw("SUBSTRING_INDEX(CITRN_DOCNO, '/', 1) as CITRN_DOCNO"), 'CITRN_BRANCH')
+            // SO number shown next to the DO, so the user knows which Sales Order
+            // the confirmation belongs to.
+            ->addSelect(DB::raw('MIN(IFNULL(V3.TDLVORD_SLOC, TDLVORDDETA_SLOCD)) AS TDLVORD_SLOC'))
+            ->leftJoinSub($RSSloc, 'V3', function ($join) {
+                $join->on(DB::raw("SUBSTRING_INDEX(T_DLVORDHEAD.TDLVORD_DLVCD, '/', 1)"), '=', DB::raw('V3.TDLVORD_BASE'))
+                    ->on('T_DLVORDHEAD.TDLVORD_BRANCH', '=', 'V3.TDLVORD_BASE_BRANCH');
+            })
             ->join('T_DLVORDDETA', function ($join) {
-                $join->on('TDLVORD_DLVCD', '=', 'TDLVORDDETA_DLVCD')->on('TDLVORD_BRANCH', '=', 'TDLVORDDETA_BRANCH')
+                $join->on('T_DLVORDHEAD.TDLVORD_DLVCD', '=', 'T_DLVORDDETA.TDLVORDDETA_DLVCD')
+                    ->on('T_DLVORDHEAD.TDLVORD_BRANCH', '=', 'T_DLVORDDETA.TDLVORDDETA_BRANCH')
                     ->whereNull(DB::raw("NULLIF(TDLVORDDETA_ITMCD_ACT, '')"));
             })
             ->leftJoin('M_CUS', function ($join) {
@@ -2398,6 +2771,7 @@ class DeliveryController extends Controller
         $getDet = T_DLVORDDETA::on($this->dedicatedConnection)->select(
             'T_DLVORDDETA.id',
             'T_DLVORDDETA.TDLVORDDETA_DLVCD',
+            'T_DLVORDDETA.TDLVORDDETA_SLOCD',
             'T_DLVORDDETA.TDLVORDDETA_ITMCD',
             'T_DLVORDDETA.TDLVORDDETA_ITMCD_ACT',
             'T_DLVORDDETA.TDLVORDDETA_ITMQT',
@@ -2407,6 +2781,7 @@ class DeliveryController extends Controller
         )->groupBy(
                 'T_DLVORDDETA.id',
                 'T_DLVORDDETA.TDLVORDDETA_DLVCD',
+                'T_DLVORDDETA.TDLVORDDETA_SLOCD',
                 'T_DLVORDDETA.TDLVORDDETA_ITMCD',
                 'T_DLVORDDETA.TDLVORDDETA_ITMCD_ACT',
                 'T_DLVORDDETA.TDLVORDDETA_ITMQT',
@@ -2426,29 +2801,408 @@ class DeliveryController extends Controller
             ->whereNull(DB::raw("NULLIF(TDLVORDDETA_ITMCD_ACT, '')"))
             ->get();
 
-        return $getDet->toArray();
+        // t_2a1d7ec7 -- renewal lines only: propose the item code the parent SO
+        // actually shipped for the same item NAME, so the user cannot pick a
+        // wrong code. Only when the parent shipped exactly one code for that
+        // name AND that code still has carried qty. Two codes = the user must
+        // choose; guessing here would silently mis-bill a different unit.
+        $base = base64_decode($dlvcd);
+        $rows = $getDet->toArray();
+        $carriedCache = [];
+        foreach ($rows as &$row) {
+            $row['DEFAULT_ITMCD_ACT'] = null;
+
+            $slocd = $row['TDLVORDDETA_SLOCD'] ?? null;
+            if (!$this->isRenewalSlocd($slocd)) {
+                continue;
+            }
+
+            if (!array_key_exists($slocd, $carriedCache)) {
+                $carriedCache[$slocd] = $this->carriedQty($this->dedicatedConnection, $slocd, $base);
+            }
+            $carried = $carriedCache[$slocd];
+
+            $parentSo = preg_replace('/-\d{3}$/', '', $slocd);
+            $codes = DB::connection($this->dedicatedConnection)->table('T_DLVORDDETA')
+                ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+                ->where('TDLVORDDETA_SLOCD', $parentSo)
+                ->where('TDLVORDDETA_ITMCD', $row['TDLVORDDETA_ITMCD'])
+                ->whereRaw("NULLIF(TDLVORDDETA_ITMCD_ACT, '') IS NOT NULL")
+                ->distinct()
+                ->pluck('TDLVORDDETA_ITMCD_ACT');
+
+            if ($codes->count() !== 1) {
+                continue;
+            }
+            $code = $codes->first();
+            if (!array_key_exists($code, $carried) || $carried[$code] <= 0) {
+                continue;
+            }
+
+            $row['DEFAULT_ITMCD_ACT'] = $code;
+        }
+        unset($row);
+
+        return $rows;
+    }
+
+    /**
+     * t_e50f23bf -- a renewal SO is the original SO number plus a -NNN suffix,
+     * minted by ReceiveOrderController::saveAPI() line 324. Any other shape is a
+     * first-period SO and must keep the plain-DO path untouched.
+     */
+    private function isRenewalSlocd(?string $slocd): bool
+    {
+        return (bool) preg_match('/-\d{3}$/', (string) $slocd);
+    }
+
+    /**
+     * Resolve the child DO number a renewal should be filed under, plus the DO
+     * it extends. <base> is the base number of the ORIGINAL delivery (the one
+     * the parent SO's goods actually left on) with any /n suffix stripped, and
+     * <n> is MAX(existing suffix)+1 so a renewal never overloads a sibling.
+     *
+     * The original delivery is found through the parent SO number, not through
+     * the renewal SO, because the renewal SO has no DO of its own yet: its lines
+     * reference the parent by TDLVORDDETA_SLOCD. Returns null when there is no
+     * original delivery to extend (goods never went out), so the caller falls
+     * back to the ordinary plain-DO path.
+     */
+    private function renewalChildDoc(string $connection, string $slocd): ?array
+    {
+        // The ORIGINAL delivery was raised for the parent SO, so its lines carry
+        // the parent SO number (without the -NNN the renewal added).
+        $parentSo = preg_replace('/-\d{3}$/', '', $slocd);
+
+        $origin = T_DLVORDHEAD::on($connection)
+            ->where('TDLVORD_BRANCH', Auth::user()->branch)
+            ->where('TDLVORD_TYPE', 1)
+            ->whereExists(function ($q) use ($parentSo) {
+                $q->select(DB::raw(1))
+                    ->from('T_DLVORDDETA')
+                    ->whereColumn('TDLVORDDETA_DLVCD', 'TDLVORD_DLVCD')
+                    ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+                    ->where('TDLVORDDETA_SLOCD', '=', $parentSo)
+                    ->whereNotNull(DB::raw("NULLIF(TDLVORDDETA_ITMCD_ACT, '')"));
+            })
+            ->orderBy('TDLVORD_DLVCD')
+            ->first();
+
+        // Fall back to "any DO raised for the parent SO" when the lines were
+        // never confirmed (TDLVORDDETA_ITMCD_ACT empty): no double-out risk there
+        // either, and the child still needs a base to hang from.
+        $origin ??= T_DLVORDHEAD::on($connection)
+            ->where('TDLVORD_BRANCH', Auth::user()->branch)
+            ->where('TDLVORD_TYPE', 1)
+            ->whereExists(function ($q) use ($parentSo) {
+                $q->select(DB::raw(1))
+                    ->from('T_DLVORDDETA')
+                    ->whereColumn('TDLVORDDETA_DLVCD', 'TDLVORD_DLVCD')
+                    ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+                    ->where('TDLVORDDETA_SLOCD', '=', $parentSo);
+            })
+            ->orderBy('TDLVORD_DLVCD')
+            ->first();
+
+        if (!$origin) {
+            return null;
+        }
+
+        // Strip an existing /n suffix first: SP-26-0897/3 extends SP-26-0897.
+        $base = explode('/', $origin->TDLVORD_DLVCD)[0];
+
+        $maxSuffix = 0;
+        $siblings = T_DLVORDHEAD::on($connection)
+            ->where('TDLVORD_BRANCH', Auth::user()->branch)
+            ->where('TDLVORD_DLVCD', 'like', $base . '/%')
+            ->pluck('TDLVORD_DLVCD');
+        foreach ($siblings as $sibling) {
+            $parts = explode('/', $sibling);
+            $maxSuffix = max($maxSuffix, (int) end($parts));
+        }
+
+        // Renewal lines are copies of stock already handed over, so the child is
+        // always a split doc -- that is the flag the print and list paths already
+        // use to collapse a child back to its base number.
+        return [
+            'doc' => $base . '/' . ($maxSuffix + 1),
+            'base' => $base,
+            // The base delivery's customer: the only one a renewal may bill.
+            'cus' => (string) $origin->TDLVORD_CUSCD,
+        ];
+    }
+
+    /**
+     * t_e50f23bf -- the renewal SO, and the DO the confirmed lines actually sit
+     * on, resolved from the detail ids the client posted.
+     *
+     * Deliberately NOT resolved from the header number: confirmOutgoing() looks
+     * its header up through
+     *   CASE WHEN TYPE IN (4,5) THEN DLVCD ELSE substring_index(DLVCD,'/',1) END
+     * so for a split family that lookup matches EVERY child and returns an
+     * arbitrary one (SP-25-0011/1 when the confirmation is for .../7). That
+     * sibling's lines point at the PARENT SO, which reads as "not a renewal" and
+     * silently empties the carried budget -- the double-deduct this feature
+     * exists to prevent. The posted detail rows carry the SO the confirmation is
+     * really for, so read it there.
+     */
+    private function renewalLinesOf(string $connection, $lines): array
+    {
+        $ids = [];
+        foreach ((array) $lines as $line) {
+            if (isset($line['id']) && is_numeric($line['id'])) {
+                $ids[] = (int) $line['id'];
+            }
+        }
+
+        if (empty($ids)) {
+            return ['slocd' => '', 'doc' => ''];
+        }
+
+        $rows = T_DLVORDDETA::on($connection)
+            ->whereIn('id', $ids)
+            ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+            ->get(['TDLVORDDETA_SLOCD', 'TDLVORDDETA_DLVCD']);
+
+        $doc = (string) ($rows->first()->TDLVORDDETA_DLVCD ?? '');
+        foreach ($rows as $row) {
+            if ($this->isRenewalSlocd($row->TDLVORDDETA_SLOCD)) {
+                return ['slocd' => (string) $row->TDLVORDDETA_SLOCD, 'doc' => (string) $row->TDLVORDDETA_DLVCD];
+            }
+        }
+
+        return ['slocd' => '', 'doc' => $doc];
+    }
+
+    /**
+     * t_e50f23bf -- per item, the qty that is already physically out and may be
+     * re-billed without moving stock.
+     *
+     * $dlvcd is the BASE number of the DO family (the family root), not the child
+     * being confirmed: confirmOutgoing() resolves its head through
+     * substring_index(TDLVORD_DLVCD,'/'), so what it hands over is always the base.
+     * Passing a child here is a bug, not a variant.
+     *
+     * Populations are split by the SO on the line, never by the DO number: in this
+     * database a split family has no bare base head row -- every family root exists
+     * only as /1../n children -- so filtering the origin by "doc is not a child"
+     * drops the very lines that make up the budget.
+     *   budget          = SUM(qty) for TDLVORDDETA_SLOCD = <parentSo>, on a base doc
+     *                     or on a child alike (ACT filled = goods really went out)
+     *   already re-billed = SUM(qty) on the same family whose SLOCD is itself a
+     *                     renewal SO, excluding this renewal's own lines
+     *   carried         = budget - re-billed, floored at 0.
+     * Excluding this renewal by SO (not by doc number) is what keeps the child
+     * being confirmed from subtracting itself and landing back at zero.
+     */
+    private function carriedQty(string $connection, string $renewalSlocd, string $dlvcd): array
+    {
+        $parentSo = preg_replace('/-\d{3}$/', '', $renewalSlocd);
+        $base = explode('/', (string) $dlvcd)[0];
+
+        $origin = DB::connection($connection)->table('T_DLVORDDETA as d')
+            ->join('T_DLVORDHEAD as h', function ($j) {
+                $j->on('d.TDLVORDDETA_DLVCD', '=', 'h.TDLVORD_DLVCD')
+                    ->on('d.TDLVORDDETA_BRANCH', '=', 'h.TDLVORD_BRANCH');
+            })
+            ->where('d.TDLVORDDETA_BRANCH', Auth::user()->branch)
+            ->where('h.TDLVORD_TYPE', 1)
+            ->where('d.TDLVORDDETA_SLOCD', $parentSo)
+            // A line whose stock already came back sits in the warehouse again,
+            // so it is no longer "budget already shipped to the customer": the
+            // renewal must bill it as a fresh movement and the item code must
+            // stay pickable. Excluding it here is what makes Return open the
+            // Outgoing Confirmation lock, since DEFAULT_ITMCD_ACT is only set
+            // for codes that still carry qty.
+            ->whereNull('d.returned_at')
+            ->whereRaw("NULLIF(d.TDLVORDDETA_ITMCD_ACT, '') IS NOT NULL")
+            // pluck() does NOT add a SELECT: with groupBy in place the builder
+            // still emits `select *`, so pluck(DB::raw('SUM(...)')) reads a
+            // column that was never selected and throws on the first row.
+            // Select the aggregate explicitly, then pluck the alias.
+            ->selectRaw('d.TDLVORDDETA_ITMCD_ACT as itm, SUM(d.TDLVORDDETA_ITMQT) as qty')
+            ->groupBy('d.TDLVORDDETA_ITMCD_ACT')
+            ->pluck('qty', 'itm');
+
+        $carried = [];
+        foreach ($origin as $itm => $qty) {
+            $carried[$itm] = (float) $qty;
+        }
+
+        // Subtract what the sibling renewal children already re-billed, so two
+        // renewals of the same period cannot both skip stock for the same unit.
+        $rebilled = DB::connection($connection)->table('T_DLVORDDETA')
+            ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+            ->where(function ($q) use ($base) {
+                $q->where('TDLVORDDETA_DLVCD', $base)
+                    ->orWhere('TDLVORDDETA_DLVCD', 'like', $base . '/%');
+            })
+            ->whereRaw("TDLVORDDETA_SLOCD REGEXP ?", ['-[0-9]{3}$'])
+            ->where('TDLVORDDETA_SLOCD', '!=', $renewalSlocd)
+            ->whereRaw("NULLIF(TDLVORDDETA_ITMCD_ACT, '') IS NOT NULL")
+            ->selectRaw('TDLVORDDETA_ITMCD_ACT as itm, SUM(TDLVORDDETA_ITMQT) as qty')
+            ->groupBy('TDLVORDDETA_ITMCD_ACT')
+            ->pluck('qty', 'itm');
+
+        foreach ($rebilled as $itm => $qty) {
+            if (isset($carried[$itm])) {
+                $carried[$itm] = max(0.0, $carried[$itm] - (float) $qty);
+            }
+        }
+
+        return $carried;
     }
 
     function confirmOutgoing(Request $request)
     {
         ini_set('max_execution_time', 300);
         if (count($request->data) > 0) {
-            $hasilZero = [];
-            foreach ($request->data as $rCheck) {
-                $cekStock = C_ITRN::on($this->dedicatedConnection)
-                    ->selectRaw('SUM(CITRN_ITMQT) as STOCK')
-                    ->where('CITRN_BRANCH', Auth::user()->branch)
-                    ->where('CITRN_ITMCD', $rCheck['TDLVORDDETA_ITMCD_ACT'])
-                    ->havingRaw('SUM(CITRN_ITMQT) > 0');
+            $getInv = T_DLVORDHEAD::on($this->dedicatedConnection)
+                ->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
+                    THEN TDLVORD_DLVCD
+                    ELSE substring_index(TDLVORD_DLVCD, '/', 1)
+                END"), $request->id)
+                ->first();
 
-                if (isset($rCheck['BC']) && !empty($rCheck['BC'])) {
-                    $cekStock->where('id_reff', $rCheck['BC']);
+            $dlvType = (int) ($getInv->TDLVORD_TYPE ?? 1);
+            $confirmEvent = match ($dlvType) {
+                4 => 'EVENT_LIST_SERVICE_CONF',
+                2 => 'EVENT_LIST_OUT_FO_CONF',
+                3 => 'EVENT_LIST_OUT_RTN_CONF',
+                default => 'EVENT_LIST_OUT_SO_CONF',
+            };
+            $bookingEvent = match ($dlvType) {
+                1 => 'EVENT_LIST_OUT_SO',
+                2 => 'EVENT_LIST_OUT_FO',
+                3 => 'EVENT_LIST_OUT_RTN',
+                default => null,
+            };
+            // Resolved here so validation reads the very location the stock rows
+            // below are written to, instead of a hardcoded one.
+            $outLeg = $this->whFor($confirmEvent, self::FLAG_OUT, $this->dedicatedConnection, Auth::user()->branch);
+            $outLoc = $outLeg['MGECD_VALUE'] ?? 'WH1';
+            $outForm = $outLeg['MGECD_DESC'] ?? 'OUT-SHP';
+
+            // Availability is checked per item (per barcode when one is chosen)
+            // against $outLoc only, and before anything is written. sum() is 0 for
+            // an item with no rows, so a zero or negative balance is compared like
+            // any other - no HAVING that would drop the row and hide the shortage.
+            // Quantities of repeated items are summed first, so two lines of the
+            // same item cannot each pass on the same stock.
+            // t_e50f23bf -- a renewal child re-bills goods that are ALREADY out.
+            // Those lines must not deduct C_ITRN again and must not be blocked by
+            // the WH1 check, while lines the user added on the same DO are real
+            // physical movements and must be deducted and checked normally. The
+            // split is resolved per line, at confirm time, from the data already
+            // on the document -- no schema change:
+            //   available[item] = qty confirmed out on the original DO family
+            //                   - qty already re-billed on sibling children
+            // and each line consumes that budget in order; whatever a line cannot
+            // cover is a new movement. Resolving per line (not per document) is
+            // what stops an added item from leaving the warehouse untracked.
+            $renewalLine = $this->renewalLinesOf($this->dedicatedConnection, $request->data);
+            $renewalSlocd = $renewalLine['slocd'];
+            $carried = [];
+            if (!empty($renewalSlocd)) {
+                // carriedQty() wants the family ROOT (see its docblock). Take it
+                // from the doc the confirmed lines sit on, not from $getInv --
+                // that lookup resolves a split family to an arbitrary child.
+                $carried = $this->carriedQty(
+                    $this->dedicatedConnection,
+                    $renewalSlocd,
+                    explode('/', (string) $renewalLine['doc'])[0]
+                );
+            }
+
+            $need = [];
+            $carriedByLine = [];
+            foreach ($request->data as $idxCheck => $rCheck) {
+                if (empty($rCheck['TDLVORDDETA_ITMCD_ACT'])) {
+                    continue;
                 }
 
-                $cekStock = $cekStock->first();
+                $qty = (float) $rCheck['TDLVORDDETA_ITMQT'];
+                $itm = $rCheck['TDLVORDDETA_ITMCD_ACT'];
+                $skipTotal = 0;
 
-                if ($cekStock && $cekStock->STOCK == 0) {
-                    $hasilZero[] = $cekStock->STOCK;
+                // Consume the already-out budget for this item first; only the
+                // uncovered remainder is a new physical movement.
+                if (!empty($carried[$itm])) {
+                    $skip = min($carried[$itm], $qty);
+                    $carried[$itm] -= $skip;
+                    $qty -= $skip;
+                    $skipTotal += $skip;
+                }
+
+                $carriedByLine[$idxCheck] = $skipTotal;
+
+                if ($qty <= 0) {
+                    continue;
+                }
+
+                $key = $itm . '|' . ($rCheck['BC'] ?? '');
+                $need[$key] = ($need[$key] ?? 0) + $qty;
+            }
+
+            $hasilKurang = [];
+            foreach ($need as $key => $qty) {
+                [$itmcd, $bc] = explode('|', $key, 2);
+
+                $stock = C_ITRN::on($this->dedicatedConnection)
+                    ->where('CITRN_BRANCH', Auth::user()->branch)
+                    ->where('CITRN_LOCCD', $outLoc)
+                    ->where('CITRN_ITMCD', $itmcd);
+                if (!empty($bc)) {
+                    $stock->where('id_reff', $bc);
+                }
+                $stock = (float) $stock->sum('CITRN_ITMQT');
+
+                if ($stock < $qty) {
+                    $hasilKurang[] = 'Stock ' . $outLoc . ' for item ' . $itmcd
+                        . (!empty($bc) ? ' barcode ' . $bc : '')
+                        . ' is ' . $stock . ', required ' . $qty . '. Confirmation cancelled.';
+                }
+            }
+
+            if (count($hasilKurang) > 0) {
+                return response()->json([$hasilKurang], 406);
+            }
+
+            // t_9c974804 -- a repeat confirm must not re-mint the kwitansi number.
+            // getGencodeData('autoinv', ..., true) increments AND SAVES the counter
+            // as a side effect, so a re-confirm burns a number even if the result is
+            // discarded: the call itself has to be skipped, not just its output.
+            // The family is keyed exactly like the UPDATE further down, so the guard
+            // and the write look at the same rows.
+            $familyRecNo = T_DLVORDHEAD::on($this->dedicatedConnection)
+                ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $request->id)
+                ->whereNotNull('TDLVORD_REC_NO')
+                ->where('TDLVORD_REC_NO', '!=', '')
+                ->value('TDLVORD_REC_NO');
+
+            // Partial confirmation of an already-numbered family is a real flow
+            // (the unconfirmed list only returns lines with an empty ITMCD_ACT),
+            // so it keeps the existing number. Only a family with nothing left to
+            // confirm is a pure repeat and is rejected here -- before the ACC post
+            // below, so a repeat cannot post the invoice a second time either.
+            if (!empty($familyRecNo)) {
+                $stillOpen = T_DLVORDDETA::on($this->dedicatedConnection)
+                    ->whereIn('TDLVORDDETA_DLVCD', function ($q) use ($request) {
+                        $q->select('TDLVORD_DLVCD')
+                            ->from('T_DLVORDHEAD')
+                            ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $request->id);
+                    })
+                    ->where(function ($q) {
+                        $q->whereNull('TDLVORDDETA_ITMCD_ACT')
+                            ->orWhere('TDLVORDDETA_ITMCD_ACT', '');
+                    })
+                    ->exists();
+
+                if (!$stillOpen) {
+                    return response()->json([[
+                        'Delivery order ' . $request->id . ' is already confirmed (kwitansi '
+                            . $familyRecNo . '). Nothing left to confirm.'
+                    ]], 409);
                 }
             }
 
@@ -2466,13 +3220,6 @@ class DeliveryController extends Controller
                 '',
                 $_COOKIE['CGID']
             );
-
-            $getInv = T_DLVORDHEAD::on($this->dedicatedConnection)
-                ->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
-                    THEN TDLVORD_DLVCD
-                    ELSE substring_index(TDLVORD_DLVCD, '/', 1)
-                END"), $request->id)
-                ->first();
 
             // return env('ACC_URL');
 
@@ -2502,15 +3249,22 @@ class DeliveryController extends Controller
 
             // End Interface ACC
 
+            // t_9c974804 -- keep the number the family already carries. Calling
+            // getGencodeData() here would advance the stored counter even when its
+            // result is thrown away, so it is only reached for a family that has no
+            // number yet. $cek is the legacy "latest exhausted number" lookup and is
+            // unused; left in place, allocation is via GEN_REF_autoinv.
             $cek = T_DLVORDHEAD::on($this->dedicatedConnection)
                 ->orderBy('updated_at', 'desc')
                 ->whereNotNull('TDLVORD_REC_NO')
                 ->where('TDLVORD_REC_NO', '!=', '')
                 ->first();
 
-            // $IDKwitansi = 'A-' . (empty($cek) ? '0000001' : sprintf('%07d', (int) substr($cek->TDLVORD_REC_NO, -7) + 1));
-            $IDKwitansi = $this->getGencodeData('autoinv', $this->dedicatedConnection, true)->getData(true)['data'] ?? null;
-            ;
+            if (empty($familyRecNo)) {
+                $IDKwitansi = $this->getGencodeData('autoinv', $this->dedicatedConnection, true)->getData(true)['data'] ?? null;
+            } else {
+                $IDKwitansi = $familyRecNo;
+            }
 
             T_DLVORDHEAD::on($this->dedicatedConnection)
                 ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $request->id)
@@ -2519,35 +3273,29 @@ class DeliveryController extends Controller
                 ]);
 
             $getTotalAmnt = 0;
-            $dlvType = (int) ($getInv->TDLVORD_TYPE ?? 1);
-            $confirmEvent = match ($dlvType) {
-                4 => 'EVENT_LIST_SERVICE_CONF',
-                2 => 'EVENT_LIST_OUT_FO_CONF',
-                3 => 'EVENT_LIST_OUT_RTN_CONF',
-                default => 'EVENT_LIST_OUT_SO_CONF',
-            };
-            $bookingEvent = match ($dlvType) {
-                1 => 'EVENT_LIST_OUT_SO',
-                2 => 'EVENT_LIST_OUT_FO',
-                3 => 'EVENT_LIST_OUT_RTN',
-                default => null,
-            };
-            $outLeg = $this->whFor($confirmEvent, self::FLAG_OUT, $this->dedicatedConnection, Auth::user()->branch);
-            $outLoc = $outLeg['MGECD_VALUE'] ?? 'WH1';
-            $outForm = $outLeg['MGECD_DESC'] ?? 'OUT-SHP';
-
-            foreach ($request->data as $r) {
+            foreach ($request->data as $idxR => $r) {
                 $dataDeta = T_DLVORDDETA::on($this->dedicatedConnection)
                     ->where('id', $r['id'])
                     ->update([
                         'TDLVORDDETA_ITMCD_ACT' => $r['TDLVORDDETA_ITMCD_ACT']
                     ]);
 
+                // t_e50f23bf -- only the qty this line could NOT cover from the
+                // already-out budget leaves the warehouse. The budget is consumed
+                // BEFORE booking, because runRoute() below with $mimic is what
+                // writes the OUT-SHP row: gating only the C_ITRN call further
+                // down left a fully-covered line deducting stock anyway.
+                $moveQty = (float) $r['TDLVORDDETA_ITMQT'] - (float) ($carriedByLine[$idxR] ?? 0);
+                if ($moveQty <= 0) {
+                    $getTotalAmnt += $r['TDLVORDDETA_ITMQT'] * $r['TDLVORDDETA_PRC'];
+                    continue;
+                }
+
                 if (!empty($bookingEvent) && !empty($r['TDLVORDDETA_ITMCD_ACT'])) {
                     $res = $this->runRoute($bookingEvent, [
                         'DOC' => $r['TDLVORDDETA_DLVCD'],
                         'ITMCD' => $r['TDLVORDDETA_ITMCD_ACT'],
-                        'QTY' => $r['TDLVORDDETA_ITMQT'],
+                        'QTY' => $moveQty,
                     ], $this->dedicatedConnection, Auth::user()->branch, true);
 
                     if (is_array($res) && isset($res['status']) && $res['status'] === false) {
@@ -2568,7 +3316,7 @@ class DeliveryController extends Controller
                     'CITRN_ISSUDT' => date('Y-m-d'),
                     'CITRN_FORM' => $outForm,
                     'CITRN_ITMCD' => $r['TDLVORDDETA_ITMCD_ACT'],
-                    'CITRN_ITMQT' => $r['TDLVORDDETA_ITMQT'] * -1,
+                    'CITRN_ITMQT' => $moveQty * -1,
                     'CITRN_PRCPER' => 0,
                     'CITRN_PRCAMT' => 0,
                     'created_by' => Auth::user()->nick_name,

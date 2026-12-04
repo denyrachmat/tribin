@@ -271,10 +271,22 @@
         <div class="col5" style="text-align:right">
             <table style="padding-left: 20%">
                 <tr>
-                    <td><b>Total</b></td>
+                    <td><b>{{ $totalDisc > 0 ? 'Total Bruto' : 'Total' }}</b></td>
                     <td><b>:</b></td>
                     <td><b>Rp {{number_format($total, 0, ".", ",")}}</b></td>
                 </tr>
+                @if(($totalDisc ?? 0) > 0)
+                <tr>
+                    <td><b>Diskon</b></td>
+                    <td><b>:</b></td>
+                    <td><b>- Rp {{number_format($totalDisc, 0, ".", ",")}}</b></td>
+                </tr>
+                <tr>
+                    <td><b>Total</b></td>
+                    <td><b>:</b></td>
+                    <td><b>Rp {{number_format($totalNet, 0, ".", ",")}}</b></td>
+                </tr>
+                @endif
                 @foreach($taxes as $key => $valueTax)
                 @php
                 $taxSum = is_array($valueTax['TTAXM_TAXAMT']) ? array_sum($valueTax['TTAXM_TAXAMT']) : 0;

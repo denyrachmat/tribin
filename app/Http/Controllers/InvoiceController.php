@@ -24,6 +24,7 @@ use Illuminate\Support\Facades\Log;
 use Codedge\Fpdf\Fpdf\Fpdf;
 use App\Models\T_DLVSJDETA;
 use App\Models\CompanyGroup;
+use App\Models\M_TAX;
 use App\Models\T_DLVPAYDETA;
 use App\Models\T_DLVACCESSORY;
 use App\Models\M_COND_GROUP;
@@ -48,9 +49,9 @@ class InvoiceController extends Controller
         date_default_timezone_set('Asia/Jakarta');
         ini_set('max_execution_time', 300);
         ini_set('memory_limit', '512M');
-        $this->dedicatedConnection = isset($_COOKIE['CGID']) && !empty($_COOKIE['CGID'])
-            ? Crypt::decryptString($_COOKIE['CGID'])
-            : '';
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw) ?? '';
         $this->fpdf = new Fpdf;
     }
     /**
@@ -220,20 +221,8 @@ class InvoiceController extends Controller
         $data = DB::connection($this->dedicatedConnection)->table('V_INVOICE_DATA')
             ->select('V_INVOICE_DATA.*')->orderBy('TDLVORD_DLVCD', 'desc');
 
-        if ($request->has('rcv') && $request->rcv === 1) {
-            $data->leftjoin(DB::raw('(
-                SELECT SUM(quantity) as RCV_QT, TRCV_REFFNO
-                FROM T_RCV_HEAD
-                INNER JOIN T_RCV_DETAIL ON T_RCV_HEAD.id = T_RCV_DETAIL.id_header
-                group by T_RCV_HEAD.id, TRCV_REFFNO, T_RCV_DETAIL.id_header
-            ) as rcv'
-            ), function ($join) {
-                $join->on(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
-                    THEN TDLVORD_DLVCD
-                    ELSE substring_index(TDLVORD_DLVCD, '/', 1)
-                END"), '=', 'rcv.TRCV_REFFNO');
-            })
-                ->where(DB::raw('COALESCE(RCV_QT, 0)'), '<', DB::raw('COALESCE(TOT_DLV, 0)'));
+        if ($request->has('rcv') && (int) $request->rcv === 1 && empty($request->pagination)) {
+            return $this->searchReturnable($request);
         }
 
         if (!empty($request->searchBy)) {
@@ -272,7 +261,9 @@ class InvoiceController extends Controller
                 return $dlv;
             });
         } else {
-            return $data->get()->map(function ($dlv) {
+            $rows = $data->get();
+
+            return $rows->map(function ($dlv) {
                 $data = $this->dataDetail(
                     base64_encode($dlv->TDLVORD_DLVCD),
                     base64_encode($dlv->TDLVORDDETA_SLOCD),
@@ -304,6 +295,135 @@ class InvoiceController extends Controller
         return $listData;
     }
 
+    /**
+     * Return picker source: DO families that still have an unreturned qty.
+     *
+     * V_INVOICE_DATA answers the same question in 22 s (retail) / 8 s (jatpt) on
+     * this data set — it aggregates per row and also fans out one row per
+     * (SO, invoice), which duplicated DO numbers in the dropdown. This reads the
+     * three tables directly: identical 2334 / 1539 result sets, 50 ms.
+     * V_INVOICE_DATA itself is untouched.
+     */
+    private function searchReturnable($request)
+    {
+        $conn = DB::connection($this->dedicatedConnection);
+
+        // One row per DO family. Type 4/5 documents are their own family, everything
+        // else collapses onto the number before the first "/" — same rule as the view.
+        $fam = "CASE WHEN h.TDLVORD_TYPE = 4 OR h.TDLVORD_TYPE = 5
+                      THEN h.TDLVORD_DLVCD
+                      ELSE SUBSTRING_INDEX(h.TDLVORD_DLVCD, '/', 1) END";
+
+        $sql = "
+            SELECT
+                g.fam                       AS TDLVORD_DLVCD,
+                g.tot                       AS TOT_DLV,
+                g.issudt                    AS TDLVORD_ISSUDT,
+                g.invcd                     AS TDLVORD_INVCD,
+                g.recno                     AS TDLVORD_REC_NO,
+                g.cuscd                     AS TDLVORD_CUSCD,
+                g.condgrp                   AS TDLVORD_CONDGRP,
+                g.type                      AS TDLVORD_TYPE,
+                g.splitj                    AS TDLVOR_ISSPLITSJ,
+                g.slocd                     AS TDLVORDDETA_SLOCD,
+                g.slo_slocd                 AS TSLO_SLOCD,
+                g.cusnm                     AS MCUS_CUSNM,
+                g.attn                      AS TQUO_ATTN,
+                CONCAT(g.fam, ' (', COALESCE(g.cusnm, ''),
+                       IF(COALESCE(g.attn, '') = '', '', CONCAT(' - ', g.attn)), ')') AS LABEL
+            FROM (
+                SELECT
+                    {$fam}                    AS fam,
+                    MAX(f.TOT_DLV)            AS tot,
+                    MAX(h.TDLVORD_ISSUDT)     AS issudt,
+                    MAX(h.TDLVORD_INVCD)      AS invcd,
+                    MAX(h.TDLVORD_REC_NO)     AS recno,
+                    MAX(h.TDLVORD_CUSCD)      AS cuscd,
+                    MAX(h.TDLVORD_CONDGRP)    AS condgrp,
+                    MAX(h.TDLVORD_TYPE)       AS type,
+                    MAX(h.TDLVOR_ISSPLITSJ)   AS splitj,
+                    MAX(f.SLOCD)              AS slocd,
+                    MAX(s.TSLO_SLOCD)         AS slo_slocd,
+                    MAX(c.MCUS_CUSNM)         AS cusnm,
+                    MAX(q.TQUO_ATTN)          AS attn,
+                    COALESCE(MAX(r.RCV_QT), 0) AS rcv
+                FROM T_DLVORDHEAD h
+                LEFT JOIN (
+                    -- Qty actually out. A renewal line re-bills the parent SO
+                    -- (SLOCD ending /2026-001) without shipping anything, so it is
+                    -- only added when no line of the family carries its base SLOCD.
+                    SELECT t.fam, SUM(t.q) AS TOT_DLV, MAX(t.s) AS SLOCD
+                    FROM (
+                        SELECT SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS fam,
+                               TDLVORDDETA_ITMQT AS q,
+                               TDLVORDDETA_SLOCD AS s
+                        FROM T_DLVORDDETA
+                        WHERE RTRIM(TDLVORDDETA_ITMCD_ACT) <> ''
+                    ) t
+                    LEFT JOIN (
+                        SELECT SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS fam,
+                               LEFT(TDLVORDDETA_SLOCD, CHAR_LENGTH(TDLVORDDETA_SLOCD) - 4) AS b
+                        FROM T_DLVORDDETA
+                        WHERE TDLVORDDETA_SLOCD REGEXP '-[0-9]{3}$'
+                          -- Only a renewal child that actually shipped may disqualify
+                          -- its family; an unshipped one left ITMCD_ACT empty and used
+                          -- to hide valid families (SP-25-0042).
+                          AND RTRIM(COALESCE(TDLVORDDETA_ITMCD_ACT, '')) <> ''
+                        GROUP BY 1, 2
+                    ) rn ON rn.fam = t.fam AND rn.b = t.s
+                    WHERE rn.fam IS NULL
+                    GROUP BY t.fam
+                ) f ON f.fam = {$fam}
+                LEFT JOIN M_CUS c
+                       ON c.MCUS_CUSCD = h.TDLVORD_CUSCD
+                      AND c.MCUS_BRANCH = h.TDLVORD_BRANCH
+                LEFT JOIN T_SLOHEAD s ON s.TSLO_SLOCD = f.SLOCD
+                LEFT JOIN T_QUOHEAD q ON q.TQUO_QUOCD = s.TSLO_QUOCD
+                LEFT JOIN (
+                    SELECT TRCV_REFFNO AS rf, SUM(quantity) AS RCV_QT
+                    FROM T_RCV_HEAD
+                    INNER JOIN T_RCV_DETAIL ON T_RCV_DETAIL.id_header = T_RCV_HEAD.id
+                    GROUP BY 1
+                ) r ON r.rf = {$fam}
+                GROUP BY fam
+                HAVING MAX(f.TOT_DLV) IS NOT NULL
+            ) g
+            WHERE COALESCE(g.rcv, 0) < COALESCE(g.tot, 0)
+        ";
+
+        // Only columns the picker can search on; nothing user-supplied reaches the SQL.
+        $searchable = [
+            'TDLVORD_DLVCD'     => 'g.fam',
+            'LABEL'             => "CONCAT(g.fam, g.cusnm, g.attn)",
+            'MCUS_CUSNM'        => 'g.cusnm',
+            'TDLVORD_INVCD'     => 'g.invcd',
+            'TDLVORD_CUSCD'     => 'g.cuscd',
+        ];
+        $bindings = [];
+        if (!empty($request->searchValue)) {
+            // Unknown columns fall back to the label, so a caller that searches a column
+            // this path does not expose still gets sensible results instead of everything.
+            $col = $searchable[$request->searchBy] ?? "CONCAT(g.fam, g.cusnm, g.attn)";
+            $sql .= " AND {$col} LIKE ?";
+            $bindings[] = '%' . $request->searchValue . '%';
+        }
+        $sql .= " ORDER BY g.fam DESC";
+
+        // The picker reads only the DO number, LABEL and the three fields it forwards to
+        // getDataDetail; the per-row detail call (2334 rows) was the rest of the 22 s.
+        return collect($conn->select($sql, $bindings))->map(function ($dlv) {
+            $dlv->dlvacc = [];
+            $dlv->payment = [];
+            $dlv->condition = [];
+            $dlv->spk = [];
+            $dlv->dlvsj = [];
+            $dlv->dlvdet = [];
+            $dlv->sloDet = [];
+
+            return $dlv;
+        });
+    }
+
     public function searchUpdate(Request $request)
     {
         $conn = $this->dedicatedConnection;
@@ -314,13 +434,50 @@ class InvoiceController extends Controller
         $searchBy = strtoupper((string) $request->input('searchBy', ''));
         $searchValue = trim((string) $request->input('searchValue', ''));
 
-        // ekspresi parent (gabung /1,/2,/3 jadi induk)
-        $parentExpr = "
+        // t_rental_family -- list ini dikunci ke KELUARGA NOMOR SO, bukan nomor DO.
+        // Perpanjangan menambah -001/-002 pada nomor SO dan selalu dapat DO baru,
+        // jadi kunci berbasis DO tidak akan pernah menyatukan induk dengan
+        // perpanjangannya. Split SJ (/1../3) tetap benar: anak-anaknya memang
+        // satu SO.
+        // DO yang barisnya menunjuk lebih dari satu keluarga SO tetap memakai
+        // nomor DO sebagai kunci -- dikelompokkan per SO ia akan tampil dua kali
+        // dengan qty dobel.
+        $famExprOf = function (string $a) {
+            return "
             CASE
-                WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5 THEN TDLVORD_DLVCD
-                ELSE SUBSTRING_INDEX(TDLVORD_DLVCD,'/',1)
+                WHEN $a.TDLVORDDETA_SLOCD REGEXP '-[0-9]{3}$'
+                    THEN LEFT($a.TDLVORDDETA_SLOCD, CHAR_LENGTH($a.TDLVORDDETA_SLOCD) - 4)
+                ELSE $a.TDLVORDDETA_SLOCD
             END
-            ";
+        ";
+        };
+        $famExpr = $famExprOf('d');
+        $famTableSqlOf = function (string $a = 'd') use ($famExprOf) {
+            return "(
+            SELECT TDLVORDDETA_DLVCD AS fam_dlvcd,
+                   CASE WHEN COUNT(DISTINCT {$famExprOf($a)}) = 1 THEN MAX({$famExprOf($a)}) END AS fam_slocd
+            FROM T_DLVORDDETA AS {$a}
+            WHERE TDLVORDDETA_SLOCD IS NOT NULL AND TDLVORDDETA_SLOCD <> ''
+            GROUP BY TDLVORDDETA_DLVCD
+        )";
+        };
+        $famTableSql = $famTableSqlOf('d');
+        $famTable = DB::raw($famTableSql . " AS famt");
+
+        // kunci baris: keluarga SO bila seluruh baris DO menunjuk satu keluarga
+        $famKeyOf = function (string $h, string $fam = 'famt') {
+            return "
+            CASE
+                WHEN $h.TDLVORD_TYPE = 4 OR $h.TDLVORD_TYPE = 5 THEN $h.TDLVORD_DLVCD
+                WHEN $fam.fam_slocd IS NOT NULL THEN $fam.fam_slocd
+                ELSE CASE
+                    WHEN $h.TDLVORD_TYPE = 4 OR $h.TDLVORD_TYPE = 5 THEN $h.TDLVORD_DLVCD
+                    ELSE SUBSTRING_INDEX($h.TDLVORD_DLVCD,'/',1)
+                END
+            END
+        ";
+        };
+        $famKey = $famKeyOf('h');
 
         // tentukan sort lebih dulu supaya join bisa digate
         $hasSort = $request->has('pagination') && !empty($request->pagination['sortBy']);
@@ -328,14 +485,15 @@ class InvoiceController extends Controller
         $dir = ($hasSort && !empty($request->pagination['descending'])) ? 'desc' : 'asc';
 
         // join DETA + SLO cuma perlu kalau sort-nya pakai kolom SLO
-        $needSlo = in_array($sortBy, ['TSLO_QUOCD', 'TSLO_SLOCD'], true);
+        $needQuo = ($sortBy === 'TSLO_QUOCD');
 
         // =========================
         // STEP-1: query parent list
         // =========================
         $parentQuery = DB::connection($conn)
             ->table('T_DLVORDHEAD as h')
-            ->selectRaw("$parentExpr AS parent_dlvcd")
+            ->leftJoin($famTable, 'famt.fam_dlvcd', '=', 'h.TDLVORD_DLVCD')
+            ->selectRaw("$famKey AS parent_dlvcd")
             ->selectRaw("MAX(h.TDLVORD_DLVCD) AS sort_dlvcd")
             ->selectRaw("MAX(h.TDLVORD_ISSUDT) AS sort_issudt")
             ->selectRaw("MAX(h.TDLVORD_CONDGRP) AS sort_condgrp")
@@ -349,15 +507,19 @@ class InvoiceController extends Controller
             })
             ->selectRaw("MAX(c.MCUS_CUSNM) AS sort_cusnm")
             ->selectRaw("MAX(c.MCUS_CUSCD) AS sort_cuscd")
+            // sort Sales Order pakai kunci keluarga SO langsung (tanpa join DETA)
+            ->selectRaw("MAX(COALESCE(famt.fam_slocd, SUBSTRING_INDEX(h.TDLVORD_DLVCD,'/',1))) AS sort_slocd")
             ->groupBy('parent_dlvcd');
 
-        // join ke DETA + SLO hanya kalau dipakai untuk sort (TDLVORD_DLVCD dll tidak butuh)
-        if ($needSlo) {
+        // Quotation cuma perlu kalau dipakai untuk sort. Ambil dari kepala SO
+        // keluarga (bukan lewat DETA: join DETA memindai seluruh tabel).
+        if ($needQuo) {
             $parentQuery
-                ->leftJoin('T_DLVORDDETA as d', DB::raw('SUBSTRING_INDEX(d.TDLVORDDETA_DLVCD,\'/\',1)'), '=', DB::raw("$parentExpr"))
-                ->leftJoin('T_SLOHEAD as s', 's.TSLO_SLOCD', '=', 'd.TDLVORDDETA_SLOCD')
-                ->selectRaw("MAX(s.TSLO_QUOCD) AS sort_quocd")
-                ->selectRaw("MAX(s.TSLO_SLOCD) AS sort_slocd");
+                ->leftJoin('T_SLOHEAD as sq', function ($j) {
+                    $j->on('sq.TSLO_SLOCD', '=', 'famt.fam_slocd')
+                        ->on('sq.TSLO_BRANCH', '=', 'h.TDLVORD_BRANCH');
+                })
+                ->selectRaw("MAX(sq.TSLO_QUOCD) AS sort_quocd");
         }
 
         if ($hasSort) {
@@ -407,8 +569,18 @@ class InvoiceController extends Controller
             switch ($searchBy) {
 
                 case 'TDLVORD_DLVCD':
-                    // prefix search pakai kolom asli agar index terpakai (SP-26-0107%)
-                    $parentQuery->where('h.TDLVORD_DLVCD', 'like', $searchValue . '%');
+                    // prefix search pakai kolom asli agar index terpakai (SP-26-0107%),
+                    // dan cocokkan juga nomor SO keluarga (009/PT/SLO/XII/2026)
+                    $parentQuery->where(function ($q) use ($searchValue, $famTable) {
+                        $q->where('h.TDLVORD_DLVCD', 'like', $searchValue . '%')
+                            ->orWhereExists(function ($x) use ($searchValue, $famTable) {
+                                $x->selectRaw('1')
+                                    ->from($famTable)
+                                    ->join('T_DLVORDHEAD as h2', 'h2.TDLVORD_DLVCD', '=', 'famt.fam_dlvcd')
+                                    ->whereRaw('h2.TDLVORD_DLVCD = h.TDLVORD_DLVCD')
+                                    ->where('famt.fam_slocd', 'like', $searchValue . '%');
+                            });
+                    });
                     break;
 
                 case 'TDLVORD_CONDGRP':
@@ -472,30 +644,30 @@ class InvoiceController extends Controller
 
                 case 'TSLO_QUOCD':
                     // filter via DETA->QUO, tetap di step-1 (EXISTS)
-                    $parentQuery->whereExists(function ($q) use ($searchBy, $searchValue, $parentExpr) {
+                    $parentQuery->whereExists(function ($q) use ($searchBy, $searchValue) {
                         $q->selectRaw('1')
                             ->from('T_DLVORDDETA as d')
                             ->join('T_SLOHEAD as s', 's.TSLO_SLOCD', '=', 'd.TDLVORDDETA_SLOCD')
-                            ->whereRaw("SUBSTRING_INDEX(d.TDLVORDDETA_DLVCD,'/',1) = $parentExpr")
+                            ->whereRaw('d.TDLVORDDETA_DLVCD = h.TDLVORD_DLVCD')
                             ->where("s.$searchBy", 'like', '%' . $searchValue . '%');
                     });
                     break;
                 case 'TSLO_SLOCD':
                     // filter via DETA->SLO, tetap di step-1 (EXISTS)
-                    $parentQuery->whereExists(function ($q) use ($searchBy, $searchValue, $parentExpr) {
+                    $parentQuery->whereExists(function ($q) use ($searchBy, $searchValue) {
                         $q->selectRaw('1')
                             ->from('T_DLVORDDETA as d')
                             ->join('T_SLOHEAD as s', 's.TSLO_SLOCD', '=', 'd.TDLVORDDETA_SLOCD')
-                            ->whereRaw("SUBSTRING_INDEX(d.TDLVORDDETA_DLVCD,'/',1) = $parentExpr")
+                            ->whereRaw('d.TDLVORDDETA_DLVCD = h.TDLVORD_DLVCD')
                             ->where("s.$searchBy", 'like', '%' . $searchValue . '%');
                     });
                     break;
                 case 'TDLVORDDETA_ITMCD':
                     // filter via DETA->ITM, tetap di step-1 (EXISTS)
-                    $parentQuery->whereExists(function ($q) use ($searchBy, $searchValue, $parentExpr) {
+                    $parentQuery->whereExists(function ($q) use ($searchBy, $searchValue) {
                         $q->selectRaw('1')
                             ->from('T_DLVORDDETA as d')
-                            ->whereRaw("SUBSTRING_INDEX(d.TDLVORDDETA_DLVCD,'/',1) = $parentExpr")
+                            ->whereRaw('d.TDLVORDDETA_DLVCD = h.TDLVORD_DLVCD')
                             ->where("d.$searchBy", 'like', '%' . $searchValue . '%');
                     });
                     break;
@@ -581,12 +753,25 @@ class InvoiceController extends Controller
         // =========================
         $rowsQ = DB::connection($conn)
             ->table('T_DLVORDHEAD as h')
-            ->selectRaw("CONCAT($parentExpr, ' - ', c.MCUS_CUSNM) AS LABEL")
-            ->selectRaw("$parentExpr AS TDLVORD_DLVCD")
+            ->leftJoin($famTable, 'famt.fam_dlvcd', '=', 'h.TDLVORD_DLVCD')
+            ->selectRaw("CONCAT(COALESCE(MAX(famt.fam_slocd), MAX(h.TDLVORD_DLVCD)), ' - ', MAX(c.MCUS_CUSNM)) AS LABEL")
+            // baris menampilkan nomor SO (keluarga), bukan nomor DO: satu baris =
+            // satu SO, perpanjangan -001/-002 masuk ke baris yang sama.
+            // Satu baris = satu keluarga SO, jadi tidak ada satu nomor DO yang
+            // mewakilinya. Yang ditampilkan nomor DO paling awal, dipotong ke
+            // induknya (anak Split SJ /1../3 bukan nomor dokumen tersendiri).
+            ->selectRaw("MIN(h.TDLVORD_DLVCD) AS TDLVORD_DLVCD")
+            // kunci keluarga SO untuk baris ini (group key-nya)
+            ->selectRaw("$famKey AS FAM_KEY")
             ->selectRaw("MAX(s.TSLO_QUOCD) AS TSLO_QUOCD")
-            ->selectRaw("MAX(s.TSLO_SLOCD) AS TSLO_SLOCD")
+            ->selectRaw("COALESCE(MAX(famt.fam_slocd), MAX(s.TSLO_SLOCD)) AS TSLO_SLOCD")
             ->selectRaw("MAX(h.TDLVORD_CONDGRP) AS TDLVORD_CONDGRP")
-            ->selectRaw("MAX(h.TDLVORD_INVCD) AS TDLVORD_INVCD")
+            // t_513357eb -- invoice terbaru keluarga, bukan MAX() teks: MAX() pada
+            // kolom teks mengurut abjad ('4' > '0'), jadi invoice lama menang.
+            // Urutkan (ISSUDT, DLVCD) dulu lewat CONCAT, lalu ambil bagian invoice-nya.
+            // Sengaja bukan subquery korelasi: derived family table ikut ter-rebuild
+            // per keluarga (17s di 491 keluarga), ini satu agregat baris tunggal.
+            ->selectRaw("SUBSTRING_INDEX(MAX(CONCAT(h.TDLVORD_ISSUDT,'|',h.TDLVORD_DLVCD,'|',h.TDLVORD_INVCD)),'|',-1) AS TDLVORD_INVCD")
             ->selectRaw("MAX(c.MCUS_CUSNM) AS MCUS_CUSNM")
             ->selectRaw("MAX(c.MCUS_CUSCD) AS MCUS_CUSCD")
             ->selectRaw("MAX(c.MCUS_CUSCD) AS TDLVORD_CUSCD")
@@ -611,10 +796,9 @@ class InvoiceController extends Controller
             ->selectRaw("MAX(h.PRINTCNT_INV) AS PRINTCNT_INV")
             ->selectRaw("MAX(h.PRINTCNT_RCT) AS PRINTCNT_RCT")
             ->selectRaw("MAX(h.PRINTCNT_SJ) AS PRINTCNT_SJ")
-            ->leftJoin('T_DLVORDDETA as d', DB::raw("CASE
-                WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5 THEN TDLVORDDETA_DLVCD
-                ELSE SUBSTRING_INDEX(TDLVORDDETA_DLVCD,'/',1)
-            END"), '=', DB::raw($parentExpr))
+            // DETA di-join ke head-nya sendiri (bukan ke parent terpotong), supaya
+            // qty & item tidak berlipat pada dokumen split.
+            ->leftJoin('T_DLVORDDETA as d', 'd.TDLVORDDETA_DLVCD', '=', 'h.TDLVORD_DLVCD')
             ->leftJoin('T_SLOHEAD as s', 's.TSLO_SLOCD', '=', 'd.TDLVORDDETA_SLOCD')
             ->leftJoin('M_CUS as c', function ($join) {
                 $join->on('c.MCUS_CUSCD', '=', 'h.TDLVORD_CUSCD')
@@ -622,26 +806,124 @@ class InvoiceController extends Controller
             })
             ->leftJoin('T_QUOHEAD as qh', 'qh.TQUO_QUOCD', '=', 's.TSLO_QUOCD')
             ->whereNotNull(DB::raw("NULLIF(d.TDLVORDDETA_ITMCD_ACT, '')")) // pastikan ada detail aktif
-            ->where(function ($q) use ($parents) {
-                // pakai kolom asli (index) alih-alih CASE parent: exact parent atau prefix parent + '/'
-                $q->whereIn('h.TDLVORD_DLVCD', $parents);
-                foreach ($parents as $p) {
-                    $q->orWhere('h.TDLVORD_DLVCD', 'like', $p . '/%');
-                }
-            })
-            ->groupBy(DB::raw($parentExpr));
+            ->whereIn(DB::raw($famKey), $parents)
+            ->groupByRaw($famKey);
 
         $orderParents = implode(',', array_map(fn($p) => "'" . addslashes($p) . "'", $parents));
 
         $rows = $rowsQ
-            ->orderByRaw("FIELD($parentExpr, $orderParents)")
+            ->orderByRaw("FIELD($famKey, $orderParents)")
             ->get();
 
-        $keys = $rows->map(fn($r) => [
-            'dlvcd' => $r->TDLVORD_DLVCD,
-            'slocd' => $r->TSLO_SLOCD ?? null,
-            'cond' => $r->TDLVORD_CONDGRP ?? null,
-        ])->all();
+        // t_e50f23bf -- one aggregate for the whole page (never per row): every DO
+        // number hanging under the base numbers just fetched, with the SO and the
+        // rental period it carries. Feeds the row badge (how many periods) and the
+        // print dialog (which period to print).
+        $periodsByParent = [];
+        $periodsQ = DB::connection($conn)
+            ->table('T_DLVORDHEAD as h')
+            ->leftJoin($famTable, 'famt.fam_dlvcd', '=', 'h.TDLVORD_DLVCD')
+            ->join('T_DLVORDDETA as d', 'd.TDLVORDDETA_DLVCD', '=', 'h.TDLVORD_DLVCD')
+            ->leftJoin('T_SLODETA as s', function ($j) {
+                $j->on('s.TSLODETA_SLOCD', '=', 'd.TDLVORDDETA_SLOCD')
+                    ->on('s.TSLODETA_BRANCH', '=', 'd.TDLVORDDETA_BRANCH');
+            })
+            ->whereIn(DB::raw($famKey), $parents)
+            ->groupByRaw($famKey . ", h.TDLVORD_DLVCD")
+            // periode terbaru di atas: -003, -002, -001, lalu induk
+            ->orderByDesc(DB::raw('MAX(d.TDLVORDDETA_SLOCD)'))
+            ->get([
+                DB::raw("$famKey AS parent_dlvcd"),
+                DB::raw('h.TDLVORD_DLVCD AS dlvcd'),
+                DB::raw('MAX(d.TDLVORDDETA_SLOCD) AS slocd'),
+                DB::raw('MAX(h.TDLVORD_INVCD) AS invcd'),
+                DB::raw('MAX(h.TDLVORD_ISSUDT) AS issue_dt'),
+                DB::raw('MAX(h.TDLVOR_ISSPLITSJ) AS is_split'),
+                DB::raw('MIN(s.TSLODETA_PERIOD_FR) AS period_fr'),
+                DB::raw('MAX(s.TSLODETA_PERIOD_TO) AS period_to'),
+            ]);
+
+        // Satu periode = satu nomor SO, bukan satu DO.
+        //
+        //  * Split SJ (TDLVOR_ISSPLITSJ=1): satu periode dipecah jadi beberapa DO
+        //    (SP-26-1057/1, /2) yang berbagi SO + invoice yang sama. Itu SATU baris
+        //    di dialog print dengan nomor dasarnya (SP-26-1057). SJ-nya tetap
+        //    tercetak terpisah: printSJ dengan nomor dasar sudah meloop tiap anak.
+        //    Nomor dasar memang tidak ada di T_DLVORDHEAD -- printSJ sudah
+        //    menormalkannya sendiri, jadi aman dikirim.
+        //  * Perpanjangan (-001/-002) punya DO sungguhan, jadi nomornya dipakai apa
+        //    adanya; hanya akhiran /N yang dibuang, dan hanya bila ISSPLITSJ=1.
+        //
+        //  * TAPI ISSPLITSJ=1 dipakai untuk DUA hal yang berbeda: satu SJ dipecah
+        //    jadi beberapa DO, DAN "ini DO perpanjangan hasil bagi". Keduanya
+        //    bernilai 1, jadi flag saja tidak cukup. Yang membedakan: pada split
+        //    SJ sejati nomor dasarnya TIDAK ada di T_DLVORDHEAD; pada perpanjangan
+        //    nomor dasar itu DO sungguhan dengan invoice & periode sendiri
+        //    (SP-26-1089 = Oktober, SP-26-1089/1 = Desember). Memangkas nomor di
+        //    kasus kedua membuat yang tercetak induk, bukan baris yang dipilih.
+        //    Jadi pangkas HANYA bila nomor dasarnya memang tidak ada.
+        $realBases = [];
+        foreach ($periodsQ as $p) {
+            $b = preg_replace('#/\d+$#', '', (string) $p->dlvcd);
+            if ($b !== (string) $p->dlvcd && ! isset($realBases[$b])) {
+                $realBases[$b] = DB::connection($conn)
+                    ->table('T_DLVORDHEAD')
+                    ->where('TDLVORD_DLVCD', $b)
+                    ->exists();
+            }
+        }
+
+        foreach ($periodsQ as $p) {
+            $key = $p->parent_dlvcd;
+            $slo = (string) $p->slocd;
+            if (isset($periodsByParent[$key][$slo])) {
+                $periodsByParent[$key][$slo]['n_dlvcd']++;
+                continue;
+            }
+            $split = (int) $p->is_split === 1;
+            $bare  = preg_replace('#/\d+$#', '', (string) $p->dlvcd);
+            $periodsByParent[$key][$slo] = [
+                'dlvcd' => $p->dlvcd,
+                'sj_doc' => ($split && ! ($realBases[$bare] ?? false)) ? $bare : $p->dlvcd,
+                'n_dlvcd' => 1,
+                'slocd' => $slo,
+                'invcd' => $p->invcd,
+                'issue_dt' => $p->issue_dt,
+                'period_fr' => $p->period_fr,
+                'period_to' => $p->period_to,
+            ];
+        }
+        foreach ($periodsByParent as $k => $list) {
+            $periodsByParent[$k] = array_values($list);
+        }
+
+        // Satu baris sekarang mewakili satu keluarga SO yang bisa berisi beberapa
+        // DO. Detail (SJ, payment, SPK, aksesoris) diambil per DO lalu digabung.
+        $familyDos = [];
+        $dosQ = DB::connection($conn)
+            ->table('T_DLVORDHEAD as h')
+            ->leftJoin($famTable, 'famt.fam_dlvcd', '=', 'h.TDLVORD_DLVCD')
+            ->whereIn(DB::raw($famKey), $parents)
+            ->groupByRaw($famKey . ', h.TDLVORD_DLVCD')
+            ->get([
+                DB::raw("$famKey AS parent_dlvcd"),
+                DB::raw('h.TDLVORD_DLVCD AS dlvcd'),
+            ]);
+        foreach ($dosQ as $x) {
+            $familyDos[$x->parent_dlvcd][] = $x->dlvcd;
+        }
+
+        $keys = [];
+        foreach ($rows as $r) {
+            $fk = $r->FAM_KEY ?? $r->TDLVORD_DLVCD;
+            foreach ($familyDos[$fk] ?? [$r->TDLVORD_DLVCD] as $dv) {
+                $keys[] = [
+                    'dlvcd' => $dv,
+                    'slocd' => $r->TSLO_SLOCD ?? null,
+                    'cond' => $r->TDLVORD_CONDGRP ?? null,
+                ];
+            }
+        }
 
         $details = $this->dataDetailBulk($keys, [
             'isDlvAcc' => true,
@@ -654,14 +936,29 @@ class InvoiceController extends Controller
 
         // return $details;
 
-        $rows->transform(function ($r) use ($details) {
-            $key = $r->TDLVORD_DLVCD;
+        $rows->transform(function ($r) use ($details, $periodsByParent, $familyDos) {
+            $key = $r->FAM_KEY ?? $r->TDLVORD_DLVCD;
+            $dos = $familyDos[$key] ?? [$r->TDLVORD_DLVCD];
 
-            $r->dlvsj = $details['dlvsj'][$key] ?? [];
-            $r->payment = $details['payment'][$key] ?? [];
-            $r->dlvacc = $details['dlvacc'][$key] ?? [];
+            // t_e50f23bf -- the periods hanging under this SO family. Length 1
+            // means a single period: badge hidden, print straight through.
+            $r->periods = $periodsByParent[$key] ?? [];
+            $r->dlvcds = $dos;
+
+            // ambil yang pertama tidak kosong; urutan DO sudah deterministik
+            $first = function (array $map) use ($dos) {
+                foreach ($dos as $dv) {
+                    if (!empty($map[$dv])) {
+                        return $map[$dv];
+                    }
+                }
+                return [];
+            };
+            $r->dlvsj = $first($details['dlvsj']);
+            $r->payment = $first($details['payment']);
+            $r->dlvacc = $first($details['dlvacc']);
+            $r->spk = $first($details['spk']);
             $r->condition = $details['condition'][$r->TDLVORD_CONDGRP] ?? [];
-            $r->spk = $details['spk'][$key] ?? [];
             $r->sloDet = $details['sloDet'][$r->TSLO_SLOCD] ?? [];
 
             return $r;
@@ -872,11 +1169,19 @@ class InvoiceController extends Controller
              * Karena single kamu pakai ->first(),
              * kita ambil 1 SJ row per parent_dlvcd.
              */
+            // Index by parent AND by the full SJ code: callers look the map up
+            // with the DO number of the row they are rendering, and on a split
+            // SJ that is SP-26-1828/1 while the parent is SP-26-1828. Keying
+            // only the parent made the lookup miss, dlvsj came back empty, and
+            // the list disabled the print buttons of every split DO.
             $dlvsjMap = [];
             foreach ($sjRows as $row) {
                 $k = $row->parent_dlvcd;
                 if (!isset($dlvsjMap[$k])) {
                     $dlvsjMap[$k] = $row; // ambil yang pertama (karena sudah orderByDesc id)
+                }
+                if (!isset($dlvsjMap[$row->sj_dlvcd])) {
+                    $dlvsjMap[$row->sj_dlvcd] = $row;
                 }
             }
 
@@ -887,6 +1192,66 @@ class InvoiceController extends Controller
         return $out;
     }
 
+
+
+    /**
+     * Diskon quotation untuk tiap baris SO yang akan dicetak.
+     *
+     * Diskon hanya disimpan di T_QUODETA_DISCAMT; T_SLODETA dan T_DLVORDDETA
+     * tidak punya kolom diskon, jadi angka itu harus dibaca ulang lewat
+     * SO -> quotation saat mencetak. Hasilnya per unit, supaya satu SO yang
+     * dipecah ke beberapa DO tetap membagi diskonnya secara adil:
+     * kolam diskon dibagi qty SO, lalu dikali qty yang benar-benar dicetak.
+     *
+     * @return array<string,float>  "slocd|itmcd" => diskon per unit
+     */
+    private function discPerUnitBySoLine(array $slocds): array
+    {
+        $slocds = array_values(array_unique(array_filter($slocds)));
+        if (empty($slocds)) {
+            return [];
+        }
+
+        // Dua subquery, bukan join langsung: satu SO bisa punya beberapa baris
+        // untuk item yang sama (beda periode), dan join ke T_QUODETA akan
+        // menggandakan diskonnya. Agregat dulu, baru bagi.
+        $in = implode(',', array_fill(0, count($slocds), '?'));
+        $rows = DB::connection($this->dedicatedConnection)->select(
+            "SELECT s.slocd, s.itmcd, s.so_qty, q.disc
+               FROM (
+                    SELECT h.TSLO_SLOCD AS slocd, d.TSLODETA_ITMCD AS itmcd,
+                           SUM(d.TSLODETA_ITMQT) AS so_qty, MAX(h.TSLO_QUOCD) AS quocd
+                      FROM T_SLODETA d
+                      JOIN T_SLOHEAD h ON h.TSLO_SLOCD = d.TSLODETA_SLOCD
+                                     AND h.TSLO_BRANCH = d.TSLODETA_BRANCH
+                     WHERE h.TSLO_SLOCD IN ($in)
+                     GROUP BY h.TSLO_SLOCD, d.TSLODETA_ITMCD
+               ) s
+               JOIN (
+                    SELECT TQUODETA_QUOCD AS quocd, TQUODETA_ITMCD AS itmcd,
+                           SUM(TQUODETA_DISCAMT) AS disc
+                      FROM T_QUODETA
+                     WHERE TQUODETA_DISCAMT > 0
+                       AND deleted_at IS NULL
+                     GROUP BY TQUODETA_QUOCD, TQUODETA_ITMCD
+               ) q ON q.quocd = s.quocd AND q.itmcd = s.itmcd",
+            $slocds
+        );
+
+        $out = [];
+        foreach ($rows as $r) {
+            $base = (float) $r->so_qty;
+            if ($base <= 0) {
+                continue;
+            }
+            $key = $r->slocd . '|' . $r->itmcd;
+            // Beberapa baris quotation bisa menunjuk item yang sama pada satu SO:
+            // jumlahkan, jangan saling menimpa.
+            $out[$key] = ($out[$key] ?? 0) + ((float) $r->disc / $base);
+        }
+
+        return $out;
+    }
 
     public function printInvoice(Request $request)
     {
@@ -916,7 +1281,6 @@ class InvoiceController extends Controller
         $getSLOByItem = [];
 
 
-        $taxes = $this->getTaxes($request->TSLO_SLOCD, $this->dedicatedConnection);
         $total = 0;
 
         if ($request->has('dlvdet') && count($request->dlvdet) > 0) {
@@ -938,7 +1302,37 @@ class InvoiceController extends Controller
             )['dlvdet'];
         }
 
+        $taxes = $this->taxesForPrintedDlv($dataDet, $request->TSLO_SLOCD);
+
         // return $dataDet;
+
+        // DO perpanjangan menunjuk SO-nya sendiri (013/PT/SLO/X/2026-001),
+        // sedangkan UI mengirim sloDet milik SO induk (…/2026) — harga sewa
+        // periode baru beda, jadi pencocokan ITMCD+PRC di bawah tidak ketemu
+        // dan seluruh baris invoice gugur (invoice kosong, Total Rp 0).
+        // Pencocokan harga JANGAN dilonggarkan (itu nilai yang ditagih); yang
+        // dibetulkan adalah datanya: ambil T_SLODETA untuk SO yang benar-benar
+        // ditunjuk tiap baris DO, lalu gabungkan.
+        $sloRows = collect((array) $request->sloDet);
+        $haveSlo = $sloRows->pluck('TSLODETA_SLOCD')->filter()->unique()->values()->all();
+        $needSlo = collect($dataDet)->pluck('TDLVORDDETA_SLOCD')
+            ->filter()->unique()->values()
+            ->diff($haveSlo)->values()->all();
+
+        if (! empty($needSlo)) {
+            $sloRows = $sloRows->merge(
+                T_SLODETA::on($this->dedicatedConnection)
+                    // leftJoin, bukan inner: baris dengan USAGE_DESCRIPTION NULL
+                    // tetap harus ikut, kalau tidak invoice-nya bolong lagi.
+                    // Alias kolom MUSAGE_* wajib ada karena blade memakainya.
+                    ->leftJoin('M_USAGE', 'M_USAGE.id', '=', 'TSLODETA_USAGE_DESCRIPTION')
+                    ->whereIn('TSLODETA_SLOCD', $needSlo)
+                    ->where('TSLODETA_BRANCH', Auth::user()->branch)
+                    ->get()
+                    ->toArray()
+            );
+        }
+        $sloDetAll = $sloRows->values()->all();
 
         foreach ($dataDet as $key => $value) {
             if ($value['TDLVORD_REMARK'] == 'SERVICE-INTERNAL' || $value['TDLVORD_REMARK'] == 'POS') {
@@ -947,9 +1341,28 @@ class InvoiceController extends Controller
                 $dlvDetParse[] = array_merge($value, ['totPRCSLO' => $getTotalPrice]);
             } else {
                 if ($request->TDLVORD_TYPE == 1) {
-                    $getSLOByItem = array_values(array_filter($request->sloDet, function ($f) use ($value) {
-                        return $f['TSLODETA_ITMCD'] == $value['TDLVORDDETA_ITMCD'] && $f['TSLODETA_PRC'] == $value['TDLVORDDETA_PRC'];
+                    // Baris DO anak/perpanjangan menyimpan PRC=0 — harga sewa ada
+                    // di SO, bukan di DO. Mencocokkan ITMCD+PRC karena itu tidak
+                    // pernah ketemu dan seluruh baris gugur → invoice kosong
+                    // (Total Sewa Rp 0 padahal PPN jalan). Kunci yang benar:
+                    // item + baris SO-nya. Kalau satu SO punya beberapa baris
+                    // dengan item sama, dahulukan yang harganya sama dengan DO.
+                    $getSLOByItem = array_values(array_filter($sloDetAll, function ($f) use ($value) {
+                        if ($f['TSLODETA_ITMCD'] != $value['TDLVORDDETA_ITMCD']) {
+                            return false;
+                        }
+                        $slo = $value['TDLVORDDETA_SLOCD'] ?? null;
+
+                        return $slo === null || $slo === '' || $f['TSLODETA_SLOCD'] == $slo;
                     }));
+                    if (count($getSLOByItem) > 1) {
+                        $exact = array_values(array_filter($getSLOByItem, function ($f) use ($value) {
+                            return $f['TSLODETA_PRC'] == $value['TDLVORDDETA_PRC'];
+                        }));
+                        if (count($exact)) {
+                            $getSLOByItem = $exact;
+                        }
+                    }
                 } elseif ($request->TDLVORD_TYPE == 2 || $request->TDLVORD_TYPE == 3) {
                     $getSLOByItemX = json_decode(json_encode($this->search(new Request([
                         'searchBy' => 'TDLVORD_INVCD',
@@ -978,11 +1391,37 @@ class InvoiceController extends Controller
 
         // return $taxes;
 
-        $ppn = $total * 0.11;
+        // Diskon quotation: dibaca ulang dari T_QUODETA lewat SO baris ini,
+        // karena T_SLODETA / T_DLVORDDETA tidak menyimpannya.
+        $discMap = $this->discPerUnitBySoLine(array_map(
+            fn ($r) => $r['TDLVORDDETA_SLOCD'] ?? null,
+            $dlvDetParse
+        ));
+        $totalDisc = 0;
+        foreach ($dlvDetParse as $row) {
+            $unit = $discMap[($row['TDLVORDDETA_SLOCD'] ?? '') . '|' . $row['TDLVORDDETA_ITMCD']] ?? 0;
+            $totalDisc += $unit * (float) $row['TDLVORDDETA_ITMQT'];
+        }
+        $totalDisc = round($totalDisc, 2);
+        $totalNet = round($total - $totalDisc, 2);
+
+        $ppn = $totalNet * M_TAX::ppnRate();
+
+        // Baris pajak menempel pada SO, sedangkan yang ditagih adalah periode DO.
+        // DO perpanjangan / DO parsial menyewa sebagian dari kontrak, jadi PPN
+        // tersimpan (basis SO penuh) harus diskalakan ke nilai yang benar-benar
+        // ditagih — perlakuan yang sama dengan diskon di bawah. Tanpa ini invoice
+        // perpanjangan mencetak PPN seluruh kontrak, bukan PPN periode itu.
+        $taxBase = 0;
+        foreach ($taxes as $valueTaxes) {
+            $taxBase += (float) $valueTaxes['TTAXM_AMTB4TAX'];
+        }
+        $taxRatio = $taxBase > 0 ? $totalNet / $taxBase : 1;
 
         $totalTax = 0;
         foreach ($taxes as $key => $valueTaxes) {
-            $totalTax += $valueTaxes['TTAXM_TAXAMT'];
+            $taxes[$key]['TTAXM_TAXAMT'] = round((float) $valueTaxes['TTAXM_TAXAMT'] * $taxRatio, 2);
+            $totalTax += $taxes[$key]['TTAXM_TAXAMT'];
         }
 
         $getApproval = $this->getGencode(
@@ -1011,12 +1450,14 @@ class InvoiceController extends Controller
                     'telp' => $RSCG->phone,
                     'isPPN' => $getCompGroups->flg_ppn,
                     'total' => $total,
-                    'totalAll' => $total + $totalTax,
+                    'totalDisc' => $totalDisc,
+                    'totalNet' => $totalNet,
+                    'totalAll' => $totalNet + $totalTax,
                     'taxes' => $taxes,
-                    'terbilang' => $this->numberToSentence($total + $totalTax),
+                    'terbilang' => $this->numberToSentence($totalNet + $totalTax),
                     'ppn' => $ppn,
                     'dlvDetNew' => $dlvDetParse,
-                    'payment' => $request->payment,
+                    'payment' => (array) $request->payment,
                     'subject' => $Subject,
                     'approvalList' => $hasilApproval,
                 ],
@@ -1123,6 +1564,7 @@ class InvoiceController extends Controller
             'T_DLVORDDETA.TDLVORDDETA_ITMCD',
             'T_DLVORDDETA.TDLVORDDETA_ITMCD_ACT',
             'T_DLVORDDETA.TDLVORDDETA_ITMQT',
+            'T_DLVORDDETA.TDLVORDDETA_SLOCD',
             'T_DLVORDDETA.TDLVORDDETA_PRC',
             'M_ITM_GRP.MITM_ITMNM',
             'M_ITM_GRP.MITM_ITMNMREAL',
@@ -1135,6 +1577,7 @@ class InvoiceController extends Controller
                 'T_DLVORDDETA.TDLVORDDETA_ITMCD',
                 'T_DLVORDDETA.TDLVORDDETA_ITMCD_ACT',
                 'T_DLVORDDETA.TDLVORDDETA_ITMQT',
+                'T_DLVORDDETA.TDLVORDDETA_SLOCD',
                 'T_DLVORDDETA.TDLVORDDETA_PRC',
                 'M_ITM_GRP.MITM_ITMNM',
                 'M_ITM_GRP.MITM_ITMNMREAL',
@@ -1142,24 +1585,12 @@ class InvoiceController extends Controller
                 'M_ITM.MITM_MODEL',
                 'TDLVORD_REMARK'
             )
-            ->join(
-                'T_DLVORDHEAD',
-                DB::raw(
-                    "case
-                    when (TDLVOR_ISSPLITSJ <> 1) OR (TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5)
-                                then TDLVORD_DLVCD
-                                else substr(TDLVORD_DLVCD, 1, (length(TDLVORD_DLVCD) - locate('/', reverse(TDLVORD_DLVCD))))
-                        end"
-                ),
-                '=',
-                DB::raw(
-                    "case
-                        when (TDLVOR_ISSPLITSJ <> 1) OR (TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5)
-                                then TDLVORDDETA_DLVCD
-                            else substr(TDLVORDDETA_DLVCD, 1, (length(TDLVORDDETA_DLVCD) - locate('/', reverse(TDLVORDDETA_DLVCD))))
-                    end"
-                )
-            )
+            // Exact number match. The old CASE-based ON compared the family
+            // base on BOTH sides while still reading TDLVOR_ISSPLITSJ from the
+            // joined head, so a base detail row also matched the sibling split
+            // head and came back twice — a 1-unit DO showed qty 3.
+            ->join('T_DLVORDHEAD', 'T_DLVORDDETA.TDLVORDDETA_DLVCD', '=', 'T_DLVORDHEAD.TDLVORD_DLVCD')
+
             ->leftJoin("M_ITM_GRP", function ($join) {
                 $join->on('TDLVORDDETA_ITMCD', '=', 'MITM_ITMNM')
                     ->on('TDLVORDDETA_BRANCH', '=', 'M_ITM_GRP.MITM_BRANCH');
@@ -1172,15 +1603,41 @@ class InvoiceController extends Controller
             //     $join->on('T_DLVORDDETA.TDLVORDDETA_DLVCD', '=', 'TDLVORDHEAD_ALIAS.TDLVORD_DLVCD')
             //         ->on('T_DLVORDDETA.TDLVORDDETA_BRANCH', '=', 'TDLVORDHEAD_ALIAS.TDLVORD_BRANCH');
             // })
-            ->where(DB::raw("case
+            // Exact document number for the print path. The old CASE normalised it to
+            // the family base, so asking for SP-25-0042 also pulled /1 and /2 (one unit
+            // printed as 7.00) and asking for /2 pulled nothing at all (blank print).
+            // The incoming return picker is the one caller that wants the whole family,
+            // so it keeps the normalisation.
+            ->when(
+                isset($opt['osRcvOnly']) && $opt['osRcvOnly'] === true,
+                fn ($q) => $q->where(DB::raw("case
                     when (TDLVOR_ISSPLITSJ <> 1) OR (TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5)
                     then TDLVORDDETA_DLVCD
                     else substr(TDLVORDDETA_DLVCD, 1, (length(TDLVORDDETA_DLVCD) - locate('/', reverse(TDLVORDDETA_DLVCD))))
-            end"), '=', base64_decode($id));
+            end"), '=', base64_decode($id)),
+                fn ($q) => $q->where('TDLVORDDETA_DLVCD', base64_decode($id))
+            );
 
         if (isset($opt['osRcvOnly']) && $opt['osRcvOnly'] === true) {
             // semua detail parent
             $allDet = $dlvdetInit->get();
+
+            // A renewal child re-bills the parent's SO ("…/2026-001") without
+            // moving stock, so its qty must not count as returnable — SP-26-1069
+            // has one real unit out but showed 2. A plain split family reuses a
+            // single SO number across all its children (…/1..6 all carry
+            // "010/PT/SLO/I/2025-001"), so only a SO whose "-NNN" parent also
+            // appears in the family is a renewal.
+            // ponytail: renewal units shipped IN ADDITION to the carried ones are
+            // dropped too; switch to C_ITRN per-item sums if that ever happens.
+            $sloSet = $allDet->pluck('TDLVORDDETA_SLOCD')->filter()->unique()->all();
+            $allDet = $allDet->reject(function ($row) use ($sloSet) {
+                $slo = (string) $row->TDLVORDDETA_SLOCD;
+                if (!preg_match('/-\d{3}$/', $slo)) {
+                    return false;
+                }
+                return in_array(preg_replace('/-\d{3}$/', '', $slo), $sloSet, true);
+            })->values();
 
             // total sudah di-return per item (hanya dokumen return/customer, abaikan soft-delete)
             $returnedPerItem = DB::connection($this->dedicatedConnection)
@@ -1272,6 +1729,7 @@ class InvoiceController extends Controller
                                 END"
                     )
                 )
+                ->where('TDLVSJDETA_DLVCD', 'like', base64_decode($id) . '%')
                 ->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
                     THEN TDLVSJDETA_DLVCD
                     ELSE SUBSTRING_INDEX(TDLVSJDETA_DLVCD, '/', 1)
@@ -1331,7 +1789,15 @@ class InvoiceController extends Controller
     public function printKwitansi($doc)
     {
         $doc = base64_decode($doc);
-        $RSHeader = T_DLVORDHEAD::on($this->dedicatedConnection)
+        // No CompanyGroup row is fetched elsewhere in this method; the tax
+        // policy must come from the active connection, never from the request.
+        $ppnEnabled = CompanyGroup::ppnEnabled($this->dedicatedConnection);
+        // Same resolution as printSJ (t_47a3fbc6): the SPA sends the detail row's
+        // TDLVORD_DLVCD verbatim (…/3), but the CASE below normalises the *column* to
+        // the base number, so a suffixed number can never match it. Try the number
+        // exactly as given first (type 4/5 and JAT/SRV/…-1 style real numbers), then
+        // fall back to the base number for a split document.
+        $headerQuery = fn (string $docNo) => T_DLVORDHEAD::on($this->dedicatedConnection)
             ->select('TDLVORD_ISSUDT', 'MCUS_CUSNM', 'MCUS_ADDR1', 'TDLVORD_REMARK', 'MCUS_TELNO', 'TDLVORD_INVCD', 'TDLVORD_LINE', 'TDLVORD_REC_NO')
             ->leftJoin('M_CUS', function ($join) {
                 $join->on('TDLVORD_CUSCD', '=', 'MCUS_CUSCD')->on('TDLVORD_BRANCH', '=', 'MCUS_BRANCH');
@@ -1340,9 +1806,23 @@ class InvoiceController extends Controller
             ->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
                     THEN TDLVORD_DLVCD
                     ELSE SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)
-                END"), $doc)
-            ->where('TDLVORD_BRANCH', Auth::user()->branch)
-            ->first();
+                END"), $docNo)
+            ->where('TDLVORD_BRANCH', Auth::user()->branch);
+
+        $RSHeader = $headerQuery($doc)->first();
+        $docNo = $doc;
+        $splitDocNo = null;
+        if (!$RSHeader && preg_match('#^(.*)/\d+$#', $doc, $m)) {
+            // Split kwitansi printed from a detail row: the header comes from the base
+            // document, the items from the split that was actually asked for.
+            $docNo = $m[1];
+            $splitDocNo = $doc;
+            $RSHeader = $headerQuery($docNo)->first();
+        }
+
+        if (!$RSHeader) {
+            abort(404, 'Kwitansi not found');
+        }
 
         // return $RSHeader;
 
@@ -1367,10 +1847,17 @@ class InvoiceController extends Controller
                 'TDLVORD_DLVCD',
                 'TDLVORDDETA_DLVCD'
             )
-            ->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
-                    THEN TDLVORDDETA_DLVCD
-                    ELSE SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)
-                END"), $doc)
+            ->when(
+                $splitDocNo,
+                // A split was asked for: print only that split's items.
+                fn ($q) => $q->where('TDLVORDDETA_DLVCD', $splitDocNo),
+                // Base/unsplit number: keep the original CASE normalisation (type 4/5
+                // documents carry their real number verbatim, never stripped).
+                fn ($q) => $q->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
+                        THEN TDLVORDDETA_DLVCD
+                        ELSE SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)
+                    END"), $docNo)
+            )
             ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
             ->get();
 
@@ -1412,6 +1899,13 @@ class InvoiceController extends Controller
         }
 
         $totalHargaSewa = 0;
+        $totalDisc = 0;
+
+        // Diskon quotation: T_SLODETA / T_DLVORDDETA tidak menyimpannya, jadi
+        // dibaca ulang lewat SO -> quotation saat mencetak (sama seperti invoice).
+        $discMap = $this->discPerUnitBySoLine(
+            $RSDetail->pluck('TDLVORDDETA_SLOCD')->all()
+        );
 
         $PeriodFrom = '';
         $PeriodTo = '';
@@ -1446,8 +1940,8 @@ class InvoiceController extends Controller
 
             if ($r->TDLVORD_REMARK !== 'SERVICE-INTERNAL' && $r->TDLVORD_REMARK !== 'POS') {
                 if ($Usage->MITM_ITMTYPE == 1 || $Usage->MITM_ITMTYPE == 2) {
-                    $PeriodFrom = date_format(date_create($Usage->TSLODETA_PERIOD_FR), 'd-M-Y');
-                    $PeriodTo = date_format(date_create($Usage->TSLODETA_PERIOD_TO), 'd-M-Y');
+                    $PeriodFrom = \App\Support\Formatter::date($Usage->TSLODETA_PERIOD_FR ?? null, 'd-M-Y');
+                    $PeriodTo = \App\Support\Formatter::date($Usage->TSLODETA_PERIOD_TO ?? null, 'd-M-Y');
                 }
             } else {
                 $PeriodFrom = '-';
@@ -1455,13 +1949,21 @@ class InvoiceController extends Controller
             }
 
             $totalHargaSewa += $HargaSewa;
-            $DOIssuDate = date_format(date_create($RSHeader->TDLVORD_ISSUDT), 'd-M-Y');
+            $totalDisc += round(
+                ($discMap[$r->TDLVORDDETA_SLOCD . '|' . $r->TDLVORDDETA_ITMCD] ?? 0)
+                * (float) $r->TDLVORDDETA_ITMQT,
+                2
+            );
+            $DOIssuDate = \App\Support\Formatter::date($RSHeader->TDLVORD_ISSUDT ?? null, 'd-M-Y');
         }
 
-        if (in_array($this->dedicatedConnection, ['connect_jos_retail', 'connect_jos_service'])) {
-            $PPNAmount = 0;
+        // PPN dihitung dari nilai SETELAH diskon: itulah yang ditagihkan.
+        $totalNetSewa = round($totalHargaSewa - $totalDisc, 2);
+
+        if ($ppnEnabled) {
+            $PPNAmount = $totalNetSewa * M_TAX::ppnRate();
         } else {
-            $PPNAmount = $totalHargaSewa * 11 / 100;
+            $PPNAmount = 0;
         }
 
         if ($RSHeader->TDLVORD_REMARK == 'SERVICE-INTERNAL') {
@@ -1470,7 +1972,7 @@ class InvoiceController extends Controller
             $subjek = !empty($Subject) ? ucwords(trim(str_replace('penawaran', '', strtolower($Subject->TQUO_SBJCT)))) . ' Periode ' . $PeriodFrom . ' s/d ' . $PeriodTo : '';
         }
 
-        $terbilang = ucwords(rtrim($this->numberToSentence($PPNAmount + $totalHargaSewa)));
+        $terbilang = ucwords(rtrim($this->numberToSentence($PPNAmount + $totalNetSewa)));
 
         $heightBox = 115;
 
@@ -1523,16 +2025,30 @@ class InvoiceController extends Controller
 
         $this->fpdf->SetXY(10, $Yfocus);
         $this->fpdf->Cell(50, 5, '', 0, 0, 'L');
-        $this->fpdf->Cell(40, 5, ' Total', 0, 0, 'L');
+        $this->fpdf->Cell(40, 5, $totalDisc > 0 ? ' Total Bruto' : ' Total', 0, 0, 'L');
         $this->fpdf->Cell(10, 5, ' : Rp. ', 0, 0, 'L');
         $this->fpdf->Cell(40, 5, number_format($totalHargaSewa), 0, 0, 'R');
         $Yfocus += 5;
+        if ($totalDisc > 0) {
+            $this->fpdf->SetXY(10, $Yfocus);
+            $this->fpdf->Cell(50, 5, '', 0, 0, 'L');
+            $this->fpdf->Cell(40, 5, ' Diskon', 0, 0, 'L');
+            $this->fpdf->Cell(10, 5, ' : Rp. ', 0, 0, 'L');
+            $this->fpdf->Cell(40, 5, '- ' . number_format($totalDisc), 0, 0, 'R');
+            $Yfocus += 5;
+            $this->fpdf->SetXY(10, $Yfocus);
+            $this->fpdf->Cell(50, 5, '', 0, 0, 'L');
+            $this->fpdf->Cell(40, 5, ' Total', 0, 0, 'L');
+            $this->fpdf->Cell(10, 5, ' : Rp. ', 0, 0, 'L');
+            $this->fpdf->Cell(40, 5, number_format($totalNetSewa), 0, 0, 'R');
+            $Yfocus += 5;
+        }
         $this->fpdf->SetXY(10, $Yfocus);
         $this->fpdf->Cell(50, 5, '', 0, 0, 'L');
-        if (in_array($this->dedicatedConnection, ['connect_jos_retail', 'connect_jos_service'])) {
-            $this->fpdf->Cell(40, 5, ' PPN 0%', 0, 0, 'L');
+        if ($ppnEnabled) {
+            $this->fpdf->Cell(40, 5, ' ' . M_TAX::ppnLabel(), 0, 0, 'L');
         } else {
-            $this->fpdf->Cell(40, 5, ' PPN 11%', 0, 0, 'L');
+            $this->fpdf->Cell(40, 5, ' PPN 0%', 0, 0, 'L');
         }
         $this->fpdf->Cell(10, 5, ' : Rp. ', 0, 0, 'L');
         $this->fpdf->Cell(40, 5, number_format($PPNAmount), 0, 0, 'R');
@@ -1543,7 +2059,7 @@ class InvoiceController extends Controller
         $this->fpdf->Cell(50, 5, '', 0, 0, 'L');
         $this->fpdf->Cell(40, 5, ' Total Yang Dibayar', 0, 0, 'L');
         $this->fpdf->Cell(10, 5, ' : Rp. ', 0, 0, 'L');
-        $this->fpdf->Cell(40, 5, number_format($PPNAmount + $totalHargaSewa), 0, 0, 'R');
+        $this->fpdf->Cell(40, 5, number_format($PPNAmount + $totalNetSewa), 0, 0, 'R');
         $Yfocus += 6;
         $this->fpdf->SetXY(10, $Yfocus);
         $this->fpdf->Cell(50, 5, 'Lokasi', 0, 0, 'L');
@@ -1557,7 +2073,7 @@ class InvoiceController extends Controller
         $Yfocus = $this->fpdf->GetY() + 10;
         $this->fpdf->SetXY(10, $Yfocus);
         $this->fpdf->Cell(50, 5, 'Jumlah', 0, 0, 'L');
-        $this->fpdf->Cell(50, 5, ': Rp. ' . number_format($PPNAmount + $totalHargaSewa), 0, 0, 'L');
+        $this->fpdf->Cell(50, 5, ': Rp. ' . number_format($PPNAmount + $totalNetSewa), 0, 0, 'L');
         $Yfocus = 142;
 
         // logger($Yfocus);
@@ -1581,8 +2097,58 @@ class InvoiceController extends Controller
     {
         $doc = base64_decode($doc);
 
+        $docs = $this->resolveSjDocs($doc);
+        if (empty($docs)) {
+            abort(404, 'Surat Jalan not found');
+        }
+
+        // One PDF, one block of pages per document. A base number that has no head row
+        // of its own (a genuine split SJ family) prints each child as its OWN Surat
+        // Jalan: a printed SJ for one DO must show one DO, never the whole family.
+        foreach ($docs as $curDoc) {
+            $this->renderSjDocument($curDoc, $type);
+        }
+
+        $pdfFile = $this->fpdf->Output("", "S");
+
+        $this->incrementPrintCount($doc, 'PRINTCNT_SJ');
+
+        return base64_encode($pdfFile);
+    }
+
+    /**
+     * Which document numbers a print request covers.
+     *
+     * The number is matched EXACTLY. It used to be normalised to the family base on
+     * both sides of the detail join, which made a family of N heads join to all of
+     * its details (N x N rows, one header block per head, qty multiplied) and made a
+     * child number print nothing at all (blank SJ). Only when the requested number
+     * has no head row of its own do we expand to the children that do — each printed
+     * as a separate document.
+     */
+    private function resolveSjDocs(string $doc): array
+    {
+        $base = T_DLVORDHEAD::on($this->dedicatedConnection)
+            ->where('TDLVORD_DLVCD', $doc)
+            ->where('TDLVORD_BRANCH', Auth::user()->branch);
+
+        if ($base->exists()) {
+            return [$doc];
+        }
+
+        return T_DLVORDHEAD::on($this->dedicatedConnection)
+            ->where('TDLVORD_DLVCD', 'like', $doc . '/%')
+            ->where('TDLVORD_BRANCH', Auth::user()->branch)
+            ->orderBy('TDLVORD_DLVCD')
+            ->pluck('TDLVORD_DLVCD')
+            ->all();
+    }
+
+    /** Render one document (header + its own details) onto the current PDF. */
+    private function renderSjDocument(string $doc, string $type = 'out')
+    {
         $getCompGroups = CompanyGroup::where('connection', $this->dedicatedConnection)->first();
-        $RSHeader = T_DLVORDHEAD::on($this->dedicatedConnection)
+        $headerQuery = fn (string $docNo) => T_DLVORDHEAD::on($this->dedicatedConnection)
             ->select(
                 'TDLVORD_ISSUDT',
                 'MCUS_CUSNM',
@@ -1601,12 +2167,7 @@ class InvoiceController extends Controller
                 'TDLVSJDETA_STARTDT',
                 'TDLVSJDETA_ENDDT',
                 'TDLVORD_CONDGRP',
-                DB::raw(
-                    "CASE WHEN TDLVOR_ISSPLITSJ <> 1
-                        THEN TDLVORD_DLVCD
-                        ELSE SUBSTRING(TDLVORD_DLVCD, 1, LENGTH(TDLVORD_DLVCD) - LOCATE('/', REVERSE(TDLVORD_DLVCD)))
-                    END as TDLVORD_DLVCD"
-                ),
+                'TDLVORD_DLVCD',
                 'TDLVOR_ISSPLITSJ',
                 'TQUO_QUOCD',
                 'TRCV_ISSUDT'
@@ -1614,47 +2175,30 @@ class InvoiceController extends Controller
             ->leftJoin('M_CUS', function ($join) {
                 $join->on('TDLVORD_CUSCD', '=', 'MCUS_CUSCD')->on('TDLVORD_BRANCH', '=', 'MCUS_BRANCH');
             })
-            ->leftJoin(DB::raw('(SELECT * FROM T_RCV_HEAD WHERE deleted_at is NULL) T_RCV_HEAD'), DB::raw(
-                "CASE WHEN TDLVOR_ISSPLITSJ <> 1
-                        THEN TDLVORD_DLVCD
-                        ELSE SUBSTRING(TDLVORD_DLVCD, 1, LENGTH(TDLVORD_DLVCD) - LOCATE('/', REVERSE(TDLVORD_DLVCD)))
-                    END"
-            ), '=', 'TRCV_REFFNO')
+            // A receipt may be recorded against the family base number rather than the
+            // child it belongs to (112 such rows in jatpt), so accept both. Anything
+            // else would silently drop the receipt date from a child's SJ.
+            ->leftJoin(DB::raw('(SELECT * FROM T_RCV_HEAD WHERE deleted_at is NULL) T_RCV_HEAD'), function ($join) use ($docNo) {
+                $join->where('TRCV_REFFNO', '=', DB::raw('TDLVORD_DLVCD'));
+                if (str_contains($docNo, '/')) {
+                    $join->orWhere('TRCV_REFFNO', '=', substr($docNo, 0, strrpos($docNo, '/')));
+                }
+            })
+            // Exactly this document's own rows. Normalising either side to the family
+            // base turned a family of N heads into N x N rows (every head printed every
+            // sibling's items, qty multiplied) and made a child number match nothing.
             ->leftJoin(
                 'T_DLVORDDETA',
-                DB::raw(
-                    "CASE WHEN TDLVOR_ISSPLITSJ <> 1
-                        THEN TDLVORDDETA_DLVCD
-                        ELSE SUBSTRING(TDLVORDDETA_DLVCD, 1, LENGTH(TDLVORDDETA_DLVCD) - LOCATE('/', REVERSE(TDLVORDDETA_DLVCD)))
-                    END"
-                ),
-                DB::raw(
-                    "CASE WHEN TDLVOR_ISSPLITSJ <> 1
-                        THEN TDLVORD_DLVCD
-                        ELSE SUBSTRING(TDLVORD_DLVCD, 1, LENGTH(TDLVORD_DLVCD) - LOCATE('/', REVERSE(TDLVORD_DLVCD)))
-                    END"
-                )
+                function ($join) {
+                    $join->on('TDLVORDDETA_DLVCD', '=', 'TDLVORD_DLVCD')
+                        ->on('TDLVORDDETA_BRANCH', '=', 'TDLVORD_BRANCH');
+                }
             )
             ->leftJoin('T_SLOHEAD', 'TDLVORDDETA_SLOCD', 'TSLO_SLOCD')
             ->leftJoin('T_SLODETA', 'TSLO_SLOCD', 'TSLODETA_SLOCD')
             ->leftJoin('T_QUOHEAD', 'TSLO_QUOCD', 'TQUO_QUOCD')
-            ->leftJoin('T_DLVSJDETA', DB::raw(
-                "CASE WHEN TDLVOR_ISSPLITSJ <> 1
-                        THEN TDLVSJDETA_DLVCD
-                        ELSE SUBSTRING(TDLVORD_DLVCD, 1, LENGTH(TDLVSJDETA_DLVCD) - LOCATE('/', REVERSE(TDLVSJDETA_DLVCD)))
-                    END"
-            ), DB::raw("SUBSTRING_INDEX(TDLVSJDETA_DLVCD, '/', 1)"), DB::raw(
-                        "CASE WHEN TDLVOR_ISSPLITSJ <> 1
-                        THEN TDLVORD_DLVCD
-                        ELSE SUBSTRING(TDLVORD_DLVCD, 1, LENGTH(TDLVORD_DLVCD) - LOCATE('/', REVERSE(TDLVORD_DLVCD)))
-                    END"
-                    ))
-            ->where(DB::raw(
-                "CASE WHEN TDLVOR_ISSPLITSJ <> 1
-                        THEN TDLVORD_DLVCD
-                        ELSE SUBSTRING(TDLVORD_DLVCD, 1, LENGTH(TDLVORD_DLVCD) - LOCATE('/', REVERSE(TDLVORD_DLVCD)))
-                    END"
-            ), $doc)
+            ->leftJoin('T_DLVSJDETA', 'TDLVSJDETA_DLVCD', 'TDLVORD_DLVCD')
+            ->where('TDLVORD_DLVCD', $docNo)
             ->where('TDLVORD_BRANCH', Auth::user()->branch)
             ->with([
                 'condition' => function ($f) {
@@ -1666,12 +2210,7 @@ class InvoiceController extends Controller
                 'dlvsj'
             ])
             ->groupBy(
-                DB::raw(
-                    "CASE WHEN TDLVOR_ISSPLITSJ <> 1
-                        THEN TDLVORD_DLVCD
-                        ELSE SUBSTRING(TDLVORD_DLVCD, 1, LENGTH(TDLVORD_DLVCD) - LOCATE('/', REVERSE(TDLVORD_DLVCD)))
-                    END"
-                ),
+                'TDLVORD_DLVCD',
                 'TDLVORD_ISSUDT',
                 'MCUS_CUSNM',
                 'MCUS_ADDR1',
@@ -1690,8 +2229,23 @@ class InvoiceController extends Controller
                 'TDLVOR_ISSPLITSJ',
                 'TQUO_QUOCD',
                 'TRCV_ISSUDT'
-            )
-            ->first();
+            );
+
+        $RSHeader = $headerQuery($doc)->first();
+        $docNo = $doc;
+
+        if (!$RSHeader) {
+            abort(404, 'Surat Jalan not found');
+        }
+
+        // Surat Jalan Ambil is dated by the goods-receipt row. A missing TRCV_ISSUDT
+        // used to print "Palembang, -", silently shipping an undated document, so
+        // refuse to print instead of degrading. 409 (not 422): the shared axios
+        // interceptor assumes a 422 body carries an `errors` object and would throw
+        // on this plain {message}, which would hide the reason from the operator.
+        if ($type === 'inc' && empty($RSHeader->TRCV_ISSUDT)) {
+            abort(409, 'Tanggal penerimaan belum ada — dokumen penerimaan (receipt) harus dibuat dan diisi tanggalnya dulu sebelum Surat Jalan Ambil bisa dicetak.');
+        }
 
         // return $RSHeader;
 
@@ -1721,12 +2275,7 @@ class InvoiceController extends Controller
                 'TDLVORD_DLVCD',
                 'TDLVORDDETA_DLVCD'
             )
-            ->where(DB::raw(
-                "CASE WHEN TDLVOR_ISSPLITSJ <> 1
-                    THEN TDLVORD_DLVCD
-                    ELSE SUBSTRING(TDLVORDDETA_DLVCD, 1, LENGTH(TDLVORDDETA_DLVCD) - LOCATE('/', REVERSE(TDLVORDDETA_DLVCD)))
-                END"
-            ), $doc)
+            ->where('TDLVORDDETA_DLVCD', $docNo)
             ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
             ->leftjoin('T_SLODETA', function ($j) {
                 $j->on('TDLVORDDETA_SLOCD', 'TSLODETA_SLOCD');
@@ -1804,7 +2353,7 @@ class InvoiceController extends Controller
 
         $totalHargaSewa = 0;
         $totalQty = 0;
-        $DOIssuDate = date_format(date_create($RSHeader->TDLVORD_ISSUDT), 'd-M-Y');
+        $DOIssuDate = \App\Support\Formatter::date($RSHeader->TDLVORD_ISSUDT ?? null, 'd-M-Y');
         foreach ($RSDetail as $r) {
             $Usage = T_SLODETA::on($this->dedicatedConnection)->select(
                 'TSLODETA_USAGE_DESCRIPTION',
@@ -1826,8 +2375,8 @@ class InvoiceController extends Controller
             // return $r;
             if ($r->TDLVORD_TYPE < 3) {
                 $HargaSewa = ($Usage->TSLODETA_PRC * $r->TDLVORDDETA_ITMQT) + $Usage->TSLODETA_OPRPRC + $Usage->TSLODETA_MOBDEMOB;
-                $PeriodFrom = date_format(date_create($Usage->TSLODETA_PERIOD_FR), 'd-M-Y');
-                $PeriodTo = date_format(date_create($Usage->TSLODETA_PERIOD_TO), 'd-M-Y');
+                $PeriodFrom = \App\Support\Formatter::date($Usage->TSLODETA_PERIOD_FR ?? null, 'd-M-Y');
+                $PeriodTo = \App\Support\Formatter::date($Usage->TSLODETA_PERIOD_TO ?? null, 'd-M-Y');
             } else {
                 $HargaSewa = ($r->TDLVORDDETA_PRC * $r->TDLVORDDETA_ITMQT);
             }
@@ -1835,10 +2384,10 @@ class InvoiceController extends Controller
 
             $totalQty += $r->TDLVORDDETA_ITMQT;
         }
-        if (in_array($this->dedicatedConnection, ['connect_jos_retail', 'connect_jos_service'])) {
-            $PPNAmount = 0;
+        if (CompanyGroup::ppnEnabled($this->dedicatedConnection)) {
+            $PPNAmount = $totalHargaSewa * M_TAX::ppnRate();
         } else {
-            $PPNAmount = $totalHargaSewa * 11 / 100;
+            $PPNAmount = 0;
         }
 
         Log::info('subject', [
@@ -1917,7 +2466,7 @@ class InvoiceController extends Controller
                 $this->writeWrappedText(3, 10, 70, 4, $Company->address . ' Telp.' . $Company->phone);
 
                 $this->fpdf->SetFont('Arial', '', 8);
-                $rightY = $this->writeWrappedText(150, 5, 55, 4, $Branch->MBRANCH_NM . ', ' . ($type === 'inc' ? date('d-M-Y', strtotime($RSHeader->TRCV_ISSUDT)) : $DOIssuDate));
+                $rightY = $this->writeWrappedText(150, 5, 55, 4, $Branch->MBRANCH_NM . ', ' . ($type === 'inc' ? \App\Support\Formatter::date($RSHeader->TRCV_ISSUDT ?? null, 'd-M-Y') : $DOIssuDate));
                 $rightY = $this->writeWrappedText(150, $rightY + 1, 55, 4, 'Kepada ' . $RSHeader->MCUS_CUSNM);
                 $this->fpdf->SetFont('Arial', '', 5);
                 $rightY = $this->writeWrappedText(150, $rightY + 1, 55, 4, $RSHeader->MCUS_ADDR1);
@@ -1985,15 +2534,15 @@ class InvoiceController extends Controller
                     $this->fpdf->SetXY(100, $Y);
                     $this->fpdf->MultiCell(18, $rowHeight, $this->sanitizeText("{$qtyNya} {$r->MITM_STKUOM}"), 0, 'L');
                     $this->fpdf->SetXY(120, $Y);
-                    $this->fpdf->MultiCell(22, $rowHeight, empty($RSDetail[$i]->TSLODETA_PERIOD_FR) ? '-' : date('d M Y', strtotime($RSDetail[$i]->TSLODETA_PERIOD_FR)), 0, 'L');
+                    $this->fpdf->MultiCell(22, $rowHeight, \App\Support\Formatter::date($RSDetail[$i]->TSLODETA_PERIOD_FR ?? null), 0, 'L');
                     $this->fpdf->SetXY(145, $Y);
-                    $this->fpdf->MultiCell(22, $rowHeight, empty($RSDetail[$i]->TSLODETA_PERIOD_TO) ? '-' : date('d M Y', strtotime($RSDetail[$i]->TSLODETA_PERIOD_TO)), 0, 'L');
+                    $this->fpdf->MultiCell(22, $rowHeight, \App\Support\Formatter::date($RSDetail[$i]->TSLODETA_PERIOD_TO ?? null), 0, 'L');
                     if ($RSHeader->TDLVORD_TYPE != 4) {
                         if (str_contains($RSHeader->TDLVSJDETA_TYPE, 'forklift')) {
                             $this->fpdf->SetXY(170, $Y);
-                            $this->fpdf->MultiCell(35, $rowHeight, 'Jam Keluar :' . date('H:i', strtotime($RSHeader->TDLVSJDETA_STARTDT)), 0, 'L');
+                            $this->fpdf->MultiCell(35, $rowHeight, 'Jam Keluar :' . \App\Support\Formatter::date($RSHeader->TDLVSJDETA_STARTDT ?? null, 'H:i'), 0, 'L');
                             $this->fpdf->SetXY(170, $Y + 5);
-                            $this->fpdf->MultiCell(35, $rowHeight, 'Jam Masuk :' . date('H:i', strtotime($RSHeader->TDLVSJDETA_ENDDT)), 0, 'L');
+                            $this->fpdf->MultiCell(35, $rowHeight, 'Jam Masuk :' . \App\Support\Formatter::date($RSHeader->TDLVSJDETA_ENDDT ?? null, 'H:i'), 0, 'L');
                         } else {
                             $this->fpdf->SetXY(170, $Y);
                             $this->fpdf->MultiCell(35, $rowHeight, $this->sanitizeText($r->MITM_ITMCAT), 0, 'L');
@@ -2129,12 +2678,7 @@ class InvoiceController extends Controller
                         $this->fpdf->SetXY(13, 135);
                         foreach ($hasilApprovalForklift as $key => $valueRemarksForklift) {
                             if (!empty($valueRemarksForklift['name'])) {
-                                try {
-                                    $getName = ($valueRemarksForklift['name'] === 'full_name' ? $getDriver : $getOperator)[$valueRemarksForklift['name']];
-                                    $this->fpdf->Cell($startCount, 5, '(' . $getName . ')', 0, 0, 'L');
-                                } catch (\Throwable $e) {
-                                    $this->fpdf->Cell($startCount, 5, '(' . ($valueRemarksForklift['name'] ?? '                   ') . ')', 0, 0, 'L');
-                                }
+                                $this->fpdf->Cell($startCount, 5, '(' . $valueRemarksForklift['name'] . ')', 0, 0, 'L');
                             } else {
                                 $this->fpdf->Cell($startCountF, 5, '(                   )', 0, 0, 'L');
                             }
@@ -2147,12 +2691,7 @@ class InvoiceController extends Controller
                         $this->fpdf->SetXY(13, 135);
                         foreach ($hasilApproval as $key => $valueRemarks) {
                             if (!empty($valueRemarks['name'])) {
-                                try {
-                                    $getName = ($valueRemarks['name'] === 'full_name' ? $getDriver : $getOperator)[$valueRemarks['name']];
-                                    $this->fpdf->Cell($startCount, 5, '(' . $getName . ')', 0, 0, 'L');
-                                } catch (\Throwable $e) {
-                                    $this->fpdf->Cell($startCount, 5, '(' . ($valueRemarks['name'] ?? '                   ') . ')', 0, 0, 'L');
-                                }
+                                $this->fpdf->Cell($startCount, 5, '(' . $valueRemarks['name'] . ')', 0, 0, 'L');
                             } else {
                                 $this->fpdf->Cell($startCount, 5, '(                   )', 0, 0, 'L');
                             }
@@ -2174,17 +2713,12 @@ class InvoiceController extends Controller
             } // while page
 
         } // for perulangan
-
-        $pdfFile = $this->fpdf->Output("", "S");
-
-        $this->incrementPrintCount($doc, 'PRINTCNT_SJ');
-
-        return base64_encode($pdfFile);
     }
 
     public function printGensetHarian($doc)
     {
         $doc = base64_decode($doc);
+        $currentDBName = DB::connection()->getDatabaseName();
         $RSHeader = T_DLVORDHEAD::on($this->dedicatedConnection)
             ->select(
                 'TDLVORD_ISSUDT',
@@ -2273,7 +2807,7 @@ class InvoiceController extends Controller
                 $join->on('TSLODETA_SLOCD', '=', 'TDLVORDDETA_SLOCD')
                     ->on('TDLVORDDETA_ITMCD', '=', 'TSLODETA_ITMCD');
             })
-            ->join(DB::raw('jatpower_tribin.users'), 'nick_name', 'T_SLODETA.created_by')
+            ->join(DB::raw("`{$currentDBName}`.users"), 'nick_name', 'T_SLODETA.created_by')
             ->where(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), $doc)
             ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
             // ->where('MITM_ITMCAT', 'GENSET')
@@ -2305,7 +2839,7 @@ class InvoiceController extends Controller
             ->first();
 
         $Branch = M_BRANCH::select('MBRANCH_NM')->where('MBRANCH_CD', Auth::user()->branch)->first();
-        $DOIssuDate = date_format(date_create($RSHeader->TDLVORD_ISSUDT), 'd-M-Y');
+        $DOIssuDate = \App\Support\Formatter::date($RSHeader->TDLVORD_ISSUDT ?? null, 'd-M-Y');
 
         // return $RSHeader;
         foreach ($RSDetail as $key => $valueDet) {
@@ -2341,7 +2875,7 @@ class InvoiceController extends Controller
                     'left_label' => 'Nama Penyewa',
                     'left_value' => $RSHeader->MCUS_CUSNM,
                     'right_label' => 'Period Sewa',
-                    'right_value' => date('d M Y', strtotime($valueDet->TSLODETA_PERIOD_FR)) . " - " . date('d M Y', strtotime($valueDet->TSLODETA_PERIOD_TO))
+                    'right_value' => \App\Support\Formatter::date($valueDet->TSLODETA_PERIOD_FR ?? null) . " - " . \App\Support\Formatter::date($valueDet->TSLODETA_PERIOD_TO ?? null)
                 ],
                 [
                     'left_label' => 'No Telp.',
@@ -2613,68 +3147,180 @@ class InvoiceController extends Controller
         return $hasil;
     }
 
-    function cancelInvoice($doc)
+    /**
+     * Family members for the "which SO do you want to cancel?" dialog.
+     * Read-only; the delete endpoint re-checks every rule server-side.
+     */
+    function cancelDocs($id)
     {
-        $RSHeader = T_DLVORDHEAD::on($this->dedicatedConnection)
+        $family = $this->deliveryFamilyDocs(base64_decode($id));
+
+        if ($family->isEmpty()) {
+            return response()->json(['status' => false, 'message' => 'Header not found'], 404);
+        }
+
+        $rows = [];
+        foreach ($family as $h) {
+            // NULL and '' both mean "not confirmed": nothing to cancel there.
+            $confirmed = trim((string) $h->TDLVORD_REC_NO) !== '';
+
+            $rows[] = [
+                'TDLVORD_DLVCD' => $h->TDLVORD_DLVCD,
+                'TDLVORD_ISSUDT' => $h->TDLVORD_ISSUDT,
+                'TDLVORD_INVCD' => $h->TDLVORD_INVCD,
+                'TDLVORD_REC_NO' => $h->TDLVORD_REC_NO,
+                'can_cancel' => $confirmed,
+                'reason' => $confirmed
+                    ? 'Dikonfirmasi (kwitansi ' . $h->TDLVORD_REC_NO . ')'
+                    : 'Belum dikonfirmasi — tidak ada yang bisa dibatalkan',
+            ];
+        }
+
+        return ['data' => $rows];
+    }
+
+    /**
+     * One entry per document of the family the given number belongs to.
+     * A child resolves through its base, matching the rest of the module.
+     */
+    private function deliveryFamilyDocs($docNo)
+    {
+        $base = explode('/', $docNo)[0];
+
+        return T_DLVORDHEAD::on($this->dedicatedConnection)
             ->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
                     THEN TDLVORD_DLVCD
-                    ELSE substring_index(TDLVORD_DLVCD, '/', 1)
-                END"), base64_decode($doc))
-            ->first();
+                    ELSE SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)
+                END"), $base)
+            ->orderBy('TDLVORD_DLVCD')
+            ->get();
+    }
 
-        if ($RSHeader) {
+    /**
+     * Cancel a confirmation, not a document: REC_NO and the serial numbers are
+     * cleared so the document returns to Outgoing Confirmation.
+     *
+     * Without `docs` the whole family is cancelled (historic behaviour).
+     * With `docs` only the picked documents are touched, and every pick is
+     * re-checked server-side — a document that is not confirmed has nothing
+     * to cancel, and a number outside the family is refused.
+     */
+    function cancelInvoice(Request $request, $doc)
+    {
+        $docNo = base64_decode($doc);
+        $family = $this->deliveryFamilyDocs($docNo);
+
+        if ($family->isEmpty()) {
+            return response()->json(['status' => false, 'message' => 'Header not found'], 404);
+        }
+
+        $byDoc = $family->keyBy('TDLVORD_DLVCD');
+        $names = $family->pluck('TDLVORD_DLVCD')->all();
+
+        $picked = array_values(array_filter((array) $request->input('docs', []), function ($d) {
+            return is_string($d) && trim($d) !== '';
+        }));
+
+        $scoped = $picked !== [];
+
+        if ($scoped) {
+            $foreign = array_values(array_diff($picked, $names));
+            if ($foreign) {
+                return response()->json([
+                    'status' => false,
+                    'message' => implode(', ', $foreign) . ' bukan bagian dari keluarga dokumen ini.',
+                ], 422);
+            }
+
+            $unconfirmed = [];
+            foreach ($picked as $d) {
+                if (trim((string) $byDoc[$d]->TDLVORD_REC_NO) === '') {
+                    $unconfirmed[] = $d;
+                }
+            }
+            if ($unconfirmed) {
+                return response()->json([
+                    'status' => false,
+                    'message' => implode(', ', $unconfirmed) . ' belum dikonfirmasi, tidak ada yang bisa dibatalkan.',
+                ], 422);
+            }
+
+            $targets = $picked;
+        } else {
+            $targets = $names;
+        }
+
+        $conn = $this->dedicatedConnection;
+
+        foreach ($targets as $target) {
+            $RSHeader = $byDoc[$target];
+
             if (in_array($RSHeader->TDLVORD_TYPE, ['1', '2', '3'])) {
-                T_DLVORDHEAD::on($this->dedicatedConnection)
-                    ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), base64_decode($doc))
-                    ->update([
-                        'TDLVORD_REC_NO' => ''
-                    ]);
+                // Whole-family cancel keeps the base-number scope it always had;
+                // a picked cancel touches only that document.
+                $headQ = T_DLVORDHEAD::on($conn);
+                $detQ = T_DLVORDDETA::on($conn);
 
-                T_DLVORDDETA::on($this->dedicatedConnection)
-                    ->where(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), base64_decode($doc))
-                    ->update([
-                        'TDLVORDDETA_ITMCD_ACT' => ''
-                    ]);
+                if ($scoped) {
+                    $headQ->where('TDLVORD_DLVCD', $target);
+                    $detQ->where('TDLVORDDETA_DLVCD', $target);
+                } else {
+                    $headQ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $docNo);
+                    $detQ->where(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), $docNo);
+                }
+
+                $headQ->update(['TDLVORD_REC_NO' => '']);
+                $detQ->update(['TDLVORDDETA_ITMCD_ACT' => '']);
 
                 if ($RSHeader->TDLVORD_TYPE == 3) {
-                    C_ITRN::on($this->dedicatedConnection)
-                        ->where(DB::raw("CITRN_DOCNO"), base64_decode($doc))
-                        ->delete();
-                    T_DLVORDDETA::on($this->dedicatedConnection)
-                        ->where(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), base64_decode($doc))->delete();
-                    T_DLVORDHEAD::on($this->dedicatedConnection)
-                        ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), base64_decode($doc))->delete();
+                    $itrnQ = C_ITRN::on($conn);
+                    $delDetQ = T_DLVORDDETA::on($conn);
+                    $delHeadQ = T_DLVORDHEAD::on($conn);
+
+                    if ($scoped) {
+                        $itrnQ->where('CITRN_DOCNO', $target);
+                        $delDetQ->where('TDLVORDDETA_DLVCD', $target);
+                        $delHeadQ->where('TDLVORD_DLVCD', $target);
+                    } else {
+                        $itrnQ->where('CITRN_DOCNO', $docNo);
+                        $delDetQ->where(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), $docNo);
+                        $delHeadQ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $docNo);
+                    }
+
+                    $itrnQ->delete();
+                    $delDetQ->delete();
+                    $delHeadQ->delete();
                 }
             } else {
-                T_DLVORDHEAD::on($this->dedicatedConnection)
-                    ->where('TDLVORD_DLVCD', base64_decode($doc))
+                T_DLVORDHEAD::on($conn)
+                    ->where('TDLVORD_DLVCD', $target)
                     ->delete();
 
-                T_DLVORDDETA::on($this->dedicatedConnection)
-                    ->where('TDLVORDDETA_DLVCD', base64_decode($doc))
+                T_DLVORDDETA::on($conn)
+                    ->where('TDLVORDDETA_DLVCD', $target)
                     ->delete();
 
                 if ($RSHeader->TDLVORD_TYPE == 4) {
-                    C_ITRN::on($this->dedicatedConnection)
-                        ->where('CITRN_DOCNO', base64_decode($doc))
+                    C_ITRN::on($conn)
+                        ->where('CITRN_DOCNO', $target)
                         ->delete();
 
-                    $splitDoc = explode('-', base64_decode($doc));
+                    $splitDoc = explode('-', $target);
 
-                    $cekHead = T_SRV_HEAD::on($this->dedicatedConnection)->where('SRVH_DOCNO', $splitDoc[0])->first();
+                    $cekHead = T_SRV_HEAD::on($conn)->where('SRVH_DOCNO', $splitDoc[0])->first();
                     if (!empty($cekHead)) {
-                        $getDetailID = T_SRV_DET::on($this->dedicatedConnection)
+                        $getDetailID = T_SRV_DET::on($conn)
                             ->where('TSRVH_ID', $cekHead->id)
                             ->where('TSRVD_LINE', $splitDoc[1])
                             ->first();
 
                         if (!empty($getDetailID)) {
-                            T_SRV_DET::on($this->dedicatedConnection)->where('id', $getDetailID->id)->update([
+                            T_SRV_DET::on($conn)->where('id', $getDetailID->id)->update([
                                 'TSRVD_FLGSTS' => 1,
                                 // 'TSRVD_REMARK' => $getDetailID->TSRVD_REMARK. ' - Additional items.'
                             ]);
 
-                            T_SRV_FIXDET::on($this->dedicatedConnection)->where('TSRVD_ID', $getDetailID->id)
+                            T_SRV_FIXDET::on($conn)->where('TSRVD_ID', $getDetailID->id)
                                 ->update([
                                     'TSRVF_ISCONF' => 0,
                                 ]);
@@ -2687,8 +3333,9 @@ class InvoiceController extends Controller
         return response()->json([
             'status' => true,
             'message' => 'Invoice is canceled',
-            'data' => $RSHeader,
-            'conn' => $this->dedicatedConnection
+            'data' => $family->first(),
+            'canceled' => $targets,
+            'conn' => $conn
         ]);
     }
 }

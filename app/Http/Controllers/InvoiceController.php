@@ -359,6 +359,13 @@ class InvoiceController extends Controller
                                TDLVORDDETA_SLOCD AS s
                         FROM T_DLVORDDETA
                         WHERE RTRIM(TDLVORDDETA_ITMCD_ACT) <> ''
+                          -- Return hanya untuk barang. Item bertipe jasa
+                          -- (MITM_ITMTYPE='3': OPERATOR, MOBILISASI & DEMOBILISASI,
+                          -- UANG MAKAN OPERATOR, JASA SERVICE) tidak punya wujud
+                          -- yang bisa dikembalikan ke gudang.
+                          AND TDLVORDDETA_ITMCD_ACT NOT IN (
+                              SELECT MITM_ITMCD FROM M_ITM WHERE MITM_ITMTYPE = '3'
+                          )
                     ) t
                     LEFT JOIN (
                         SELECT SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS fam,

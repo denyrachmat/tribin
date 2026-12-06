@@ -308,6 +308,10 @@ class InvoiceController extends Controller
     {
         $conn = DB::connection($this->dedicatedConnection);
 
+        if ($request->filled('group')) {
+            return $this->searchReturnableByItem($request, $conn);
+        }
+
         // One row per DO family. Type 4/5 documents are their own family, everything
         // else collapses onto the number before the first "/" — same rule as the view.
         $fam = "CASE WHEN h.TDLVORD_TYPE = 4 OR h.TDLVORD_TYPE = 5
@@ -431,6 +435,122 @@ class InvoiceController extends Controller
         });
     }
 
+    /**
+     * Return picker, grouped per customer + item.
+     *
+     * A rental unit renewed a dozen times leaves one DO per period, so the flat
+     * list is mostly the same genset over and over (1.495 rows on staging, 41
+     * DOs for one unit). Rows keep their real DO number — the form only
+     * understands document numbers — but a header row is interleaved per
+     * customer+item, so the picker reads as a list of units with that unit's
+     * renewal periods underneath. The user picks which period to close.
+     */
+    private function searchReturnableByItem($request, $conn)
+    {
+        $sql = "
+            SELECT
+                x.fam           AS TDLVORD_DLVCD,
+                x.act           AS ITMCD,
+                x.q             AS TOT_DLV,
+                dh.issudt       AS TDLVORD_ISSUDT,
+                dh.cus          AS TDLVORD_CUSCD,
+                dh.branch       AS TDLVORD_BRANCH,
+                dh.invcd        AS TDLVORD_INVCD,
+                dh.recno        AS TDLVORD_REC_NO,
+                dh.condgrp      AS TDLVORD_CONDGRP,
+                dh.type         AS TDLVORD_TYPE,
+                dh.splitj       AS TDLVOR_ISSPLITSJ,
+                x.slocd         AS TDLVORDDETA_SLOCD,
+                s.TSLO_SLOCD    AS TSLO_SLOCD,
+                c.MCUS_CUSNM    AS MCUS_CUSNM,
+                i.MITM_ITMNM    AS ITMNM,
+                q.TQUO_ATTN     AS TQUO_ATTN,
+                CONCAT(COALESCE(c.MCUS_CUSNM, dh.cus), '  ·  ',
+                       COALESCE(i.MITM_ITMNM, ''), '  (', x.act, ')') AS GRP,
+                CONCAT(x.fam, '  —  ', DATE_FORMAT(dh.issudt, '%d %b %Y'),
+                       '  ·  qty ', x.q) AS LABEL
+            FROM (
+                SELECT SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS fam,
+                       TDLVORDDETA_ITMCD_ACT AS act,
+                       SUM(TDLVORDDETA_ITMQT) AS q,
+                       MAX(TDLVORDDETA_SLOCD) AS slocd
+                FROM T_DLVORDDETA
+                WHERE RTRIM(COALESCE(TDLVORDDETA_ITMCD_ACT, '')) <> ''
+                  -- Service items never come back to the warehouse.
+                  AND TDLVORDDETA_ITMCD_ACT NOT IN (
+                      SELECT MITM_ITMCD FROM M_ITM WHERE MITM_ITMTYPE = '3'
+                  )
+                  AND deleted_at IS NULL
+                GROUP BY 1, 2
+            ) x
+            JOIN (
+                SELECT SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1) AS fam,
+                       MAX(TDLVORD_CUSCD)    AS cus,
+                       MAX(TDLVORD_BRANCH)   AS branch,
+                       MAX(TDLVORD_ISSUDT)   AS issudt,
+                       MAX(TDLVORD_INVCD)    AS invcd,
+                       MAX(TDLVORD_REC_NO)   AS recno,
+                       MAX(TDLVORD_CONDGRP)  AS condgrp,
+                       MAX(TDLVORD_TYPE)     AS type,
+                       MAX(TDLVOR_ISSPLITSJ) AS splitj
+                FROM T_DLVORDHEAD GROUP BY 1
+            ) dh ON dh.fam = x.fam
+            LEFT JOIN (
+                SELECT TRCV_REFFNO AS rf, d.item_code AS act, SUM(d.quantity) AS RCV_QT
+                FROM T_RCV_HEAD
+                INNER JOIN T_RCV_DETAIL d ON d.id_header = T_RCV_HEAD.id
+                GROUP BY 1, 2
+            ) r ON r.rf = x.fam AND r.act = x.act
+            LEFT JOIN M_CUS c ON c.MCUS_CUSCD = dh.cus AND c.MCUS_BRANCH = dh.branch
+            LEFT JOIN M_ITM i ON i.MITM_ITMCD = x.act
+            LEFT JOIN T_SLOHEAD s ON s.TSLO_SLOCD = x.slocd
+            LEFT JOIN T_QUOHEAD q ON q.TQUO_QUOCD = s.TSLO_QUOCD
+            WHERE COALESCE(r.RCV_QT, 0) < x.q
+        ";
+
+        $searchable = [
+            'TDLVORD_DLVCD' => 'x.fam',
+            'LABEL'         => 'x.fam',
+            'MCUS_CUSNM'    => 'dh.cus',
+            'TDLVORD_INVCD' => 'dh.invcd',
+            'TDLVORD_CUSCD' => 'dh.cus',
+        ];
+        $bindings = [];
+        if (!empty($request->searchValue)) {
+            $col = $searchable[$request->searchBy] ?? 'x.fam';
+            $sql .= " AND {$col} LIKE ?";
+            $bindings[] = '%' . trim($request->searchValue) . '%';
+        }
+        $sql .= " ORDER BY GRP, dh.issudt DESC";
+
+        $out = [];
+        $last = null;
+        foreach ($conn->select($sql, $bindings) as $row) {
+            // Interleaved header. Quasar renders options flat, so the group
+            // heading has to be a row of its own; `disable` keeps it from being
+            // picked and out of the model.
+            if ($row->GRP !== $last) {
+                $last = $row->GRP;
+                $out[] = (object) [
+                    'GRP'           => $row->GRP,
+                    'LABEL'         => $row->GRP,
+                    'TDLVORD_DLVCD' => null,
+                    'ITMCD'         => $row->ITMCD,
+                    'disable'       => true,
+                ];
+            }
+            $row->dlvacc = [];
+            $row->payment = [];
+            $row->condition = [];
+            $row->spk = [];
+            $row->dlvsj = [];
+            $row->dlvdet = [];
+            $row->sloDet = [];
+            $out[] = $row;
+        }
+
+        return collect($out);
+    }
     public function searchUpdate(Request $request)
     {
         $conn = $this->dedicatedConnection;

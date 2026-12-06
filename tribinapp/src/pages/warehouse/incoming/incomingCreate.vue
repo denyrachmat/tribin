@@ -142,12 +142,33 @@
                 behavior="dialog"
                 option-label="LABEL"
                 option-value="TDLVORD_DLVCD"
+                option-disable="disable"
                 emit-value
                 map-options
                 :loading="loading"
                 :disable="header.TRCV_RCVCD !== ''"
                 @update:model-value="(value) => onSelectDN(value)"
-              />
+              >
+                <template v-slot:option="scope">
+                  <q-item v-if="scope.opt.disable" dense class="bg-grey-3">
+                    <q-item-section>
+                      <div class="text-caption text-weight-bold text-primary">
+                        {{ scope.opt.LABEL }}
+                      </div>
+                    </q-item-section>
+                  </q-item>
+                  <q-item v-else v-bind="scope.itemProps" dense>
+                    <q-item-section>
+                      <q-item-label class="text-body2">
+                        {{ scope.opt.TDLVORD_DLVCD }}
+                      </q-item-label>
+                      <q-item-label caption>
+                        {{ scope.opt.LABEL }}
+                      </q-item-label>
+                    </q-item-section>
+                  </q-item>
+                </template>
+              </q-select>
             </div>
           </div>
           <div class="row q-col-gutter-md q-pt-md">
@@ -487,6 +508,7 @@ const getInvoice = async (val, cols = "TDLVORD_DLVCD") => {
   await api_web
     .post("invoices/search", {
       rcv: 1,
+      group: 1,
       searchBy: cols,
       searchValue: val,
     })

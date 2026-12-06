@@ -465,8 +465,15 @@ class InvoiceController extends Controller
                 c.MCUS_CUSNM    AS MCUS_CUSNM,
                 i.MITM_ITMNM    AS ITMNM,
                 q.TQUO_ATTN     AS TQUO_ATTN,
+                -- Non-renewal groups by customer+document, because everything on
+                -- that DO goes back together. A renewal period is per unit, so
+                -- it keeps the item in the key and each period gets its own
+                -- heading.
                 CONCAT(COALESCE(c.MCUS_CUSNM, dh.cus), '  ·  ',
-                       COALESCE(i.MITM_ITMNM, ''), '  (', x.act, ')') AS GRP,
+                       CASE WHEN x.slocd REGEXP '-[0-9]{3}$'
+                            THEN CONCAT(COALESCE(i.MITM_ITMNM, ''),
+                                        '  (', x.act, ')  ·  ', x.fam)
+                            ELSE x.fam END) AS GRP,
                 -- A renewal SO is the original number plus a -NNN suffix, the
                 -- same shape DeliveryController::isRenewalSlocd() relies on.
                 CASE WHEN x.slocd REGEXP '-[0-9]{3}$' THEN 'Perpanjangan'

@@ -465,23 +465,28 @@ class InvoiceController extends Controller
                 c.MCUS_CUSNM    AS MCUS_CUSNM,
                 i.MITM_ITMNM    AS ITMNM,
                 q.TQUO_ATTN     AS TQUO_ATTN,
-                -- Non-renewal groups by customer+document, because everything on
-                -- that DO goes back together. A renewal period is per unit, so
-                -- it keeps the item in the key and each period gets its own
-                -- heading.
+                -- Non-renewals group by customer + document family, so a DO that
+                -- was split into /1../5 still reads as one document. Renewal
+                -- periods are per rented unit, so they keep the item in the key.
                 CONCAT(COALESCE(c.MCUS_CUSNM, dh.cus), '  ·  ',
                        CASE WHEN x.slocd REGEXP '-[0-9]{3}$'
                             THEN CONCAT(COALESCE(i.MITM_ITMNM, ''),
-                                        '  (', x.act, ')  ·  ', x.fam)
-                            ELSE x.fam END) AS GRP,
+                                        '  (', x.act, ')  ·  ')
+                            ELSE '' END,
+                       x.fam) AS GRP,
                 -- A renewal SO is the original number plus a -NNN suffix, the
                 -- same shape DeliveryController::isRenewalSlocd() relies on.
                 CASE WHEN x.slocd REGEXP '-[0-9]{3}$' THEN 'Perpanjangan'
                      ELSE 'Baru' END AS JENIS,
                 CONCAT(x.fam, '  —  ', x.slocd, '  ·  ',
-                       DATE_FORMAT(dh.issudt, '%d %b %Y'), '  ·  qty ', x.q) AS LABEL
+                       DATE_FORMAT(dh.issudt, '%d %b %Y'), '  ·  qty ', x.q,
+                       -- A split DO hides its pieces behind the family number;
+                       -- name them so four identical-looking rows are readable.
+                       CASE WHEN x.docs <> x.fam
+                            THEN CONCAT('  ·  dok ', x.docs) ELSE '' END) AS LABEL
             FROM (
                 SELECT SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS fam,
+                       MAX(TDLVORDDETA_DLVCD) AS docs,
                        TDLVORDDETA_ITMCD_ACT AS act,
                        SUM(TDLVORDDETA_ITMQT) AS q,
                        MAX(TDLVORDDETA_SLOCD) AS slocd
@@ -492,7 +497,7 @@ class InvoiceController extends Controller
                       SELECT MITM_ITMCD FROM M_ITM WHERE MITM_ITMTYPE = '3'
                   )
                   AND deleted_at IS NULL
-                GROUP BY 1, 2
+                GROUP BY 1, 3
             ) x
             JOIN (
                 SELECT SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1) AS fam,

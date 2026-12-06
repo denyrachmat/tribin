@@ -541,11 +541,34 @@ class InvoiceController extends Controller
 
         $out = [];
         $last = null;
+        // A non-renewal DO comes back to the warehouse as a whole, so its items
+        // collapse into one selectable row. Renewal rows stay per unit: each
+        // period is a separate thing to bring back.
+        $bucket = null;
+        $flush = function () use (&$out, &$bucket) {
+            if ($bucket === null) {
+                return;
+            }
+            $row = $bucket['row'];
+            $items = $bucket['items'];
+            $docs = $bucket['docs'];
+            sort($items);
+            $row->ITMCD = count($items) === 1 ? $items[0] : '';
+            $row->TOT_DLV = $bucket['q'];
+            $row->LABEL = $row->TDLVORD_DLVCD . '  —  ' . $row->TDLVORDDETA_SLOCD
+                . '  ·  ' . date('d M Y', strtotime($row->TDLVORD_ISSUDT))
+                . '  ·  ' . count($items) . ' item  ·  ' . implode(', ', $items)
+                . (count($docs) > 1 ? '  ·  dok ' . implode(', ', $docs) : '');
+            $out[] = $row;
+            $bucket = null;
+        };
+
         foreach ($conn->select($sql, $bindings) as $row) {
             // Interleaved header. Quasar renders options flat, so the group
             // heading has to be a row of its own; `disable` keeps it from being
             // picked and out of the model.
             if ($row->GRP !== $last) {
+                $flush();
                 $last = $row->GRP;
                 $out[] = (object) [
                     'GRP'           => $row->GRP,
@@ -562,8 +585,23 @@ class InvoiceController extends Controller
             $row->dlvsj = [];
             $row->dlvdet = [];
             $row->sloDet = [];
+
+            if ($row->JENIS !== 'Perpanjangan') {
+                if ($bucket === null) {
+                    $bucket = ['row' => $row, 'items' => [], 'docs' => [], 'q' => 0];
+                }
+                $bucket['items'][] = trim((string) $row->ITMCD);
+                $bucket['q'] += (float) $row->TOT_DLV;
+                $doc = null;
+                if (preg_match('/\bdok\s+(\S+)/', $row->LABEL, $m)) {
+                    $doc = $m[1];
+                }
+                $bucket['docs'][] = $doc ?: $row->TDLVORD_DLVCD;
+                continue;
+            }
             $out[] = $row;
         }
+        $flush();
 
         return collect($out);
     }

@@ -34,6 +34,12 @@ echo "== publish (merge) =="
 cp -a tribinapp/dist/spa/assets/. public/assets/
 cp -a tribinapp/dist/spa/index.html public/index.html
 
+# The SPA is served by a Blade view, not by public/index.html — the route
+# renders resources/views/tribinapp.blade.php, which is a byte-for-byte copy of
+# the built index.html apart from the hashed entry names. Publishing only
+# public/index.html left the running app on the previous build.
+cp -a tribinapp/dist/spa/index.html resources/views/tribinapp.blade.php
+
 if [[ $PRUNE -eq 1 ]]; then
   echo "== prune =="
   # maxdepth 1: the theme folders live one level down and are never scanned.
@@ -50,3 +56,9 @@ echo "theme assets ok"
 
 ENTRY=$(grep -o 'index-[A-Za-z0-9_-]*\.js' public/index.html)
 echo "entry: $ENTRY $(stat -c%s "public/assets/$ENTRY") bytes"
+
+# The blade copy must carry the same entry, or the deployed app keeps running
+# the previous build.
+BLADE_ENTRY=$(grep -o 'index-[A-Za-z0-9_-]*\.js' resources/views/tribinapp.blade.php)
+[[ "$BLADE_ENTRY" == "$ENTRY" ]] || { echo "MISMATCH blade=$BLADE_ENTRY"; exit 1; }
+echo "blade entry matches"

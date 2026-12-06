@@ -161,6 +161,12 @@
                     <q-item-section>
                       <q-item-label class="text-body2">
                         {{ scope.opt.TDLVORD_DLVCD }}
+                        <q-badge
+                          :color="scope.opt.JENIS === 'Perpanjangan' ? 'orange' : 'teal'"
+                          class="q-ml-xs"
+                        >
+                          {{ scope.opt.JENIS }}
+                        </q-badge>
                       </q-item-label>
                       <q-item-label caption>
                         {{ scope.opt.LABEL }}

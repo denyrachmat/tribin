@@ -467,8 +467,12 @@ class InvoiceController extends Controller
                 q.TQUO_ATTN     AS TQUO_ATTN,
                 CONCAT(COALESCE(c.MCUS_CUSNM, dh.cus), '  ·  ',
                        COALESCE(i.MITM_ITMNM, ''), '  (', x.act, ')') AS GRP,
-                CONCAT(x.fam, '  —  ', DATE_FORMAT(dh.issudt, '%d %b %Y'),
-                       '  ·  qty ', x.q) AS LABEL
+                -- A renewal SO is the original number plus a -NNN suffix, the
+                -- same shape DeliveryController::isRenewalSlocd() relies on.
+                CASE WHEN x.slocd REGEXP '-[0-9]{3}$' THEN 'Perpanjangan'
+                     ELSE 'Baru' END AS JENIS,
+                CONCAT(x.fam, '  —  ', x.slocd, '  ·  ',
+                       DATE_FORMAT(dh.issudt, '%d %b %Y'), '  ·  qty ', x.q) AS LABEL
             FROM (
                 SELECT SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS fam,
                        TDLVORDDETA_ITMCD_ACT AS act,

@@ -41,6 +41,15 @@ use Illuminate\Pagination\LengthAwarePaginator;
 class InvoiceController extends Controller
 {
     use taxesTraits, accTraits, LocationTraits;
+
+    /**
+     * Service items have no physical form to return, so the return picker must
+     * skip them. MITM_ITMTYPE cannot be trusted for this: retail keeps
+     * MOBILISASI & DEMOBILISASI and OPERATOR at type 1, jatcv keeps UANG MAKAN
+     * at type 1, so type filtering alone let 152 service lines through.
+     */
+    private const SERVICE_ITEM_RX = 'MOBILISASI|DEMOBILISASI|DEPOSIT|OPERATOR|UANG MAKAN|JASA|SINKRONISASI';
+
     protected $dedicatedConnection;
 
     protected $fpdf;
@@ -370,6 +379,14 @@ class InvoiceController extends Controller
                           AND TDLVORDDETA_ITMCD_ACT NOT IN (
                               SELECT MITM_ITMCD FROM M_ITM WHERE MITM_ITMTYPE = '3'
                           )
+                          -- The type flag is not reliable: retail keeps
+                          -- MOBILISASI & DEMOBILISASI as type 1, jatcv keeps
+                          -- OPERATOR as type 1, so service items came back into
+                          -- the picker. Exclude by what the item IS.
+                          AND TDLVORDDETA_ITMCD_ACT NOT IN (
+                              SELECT MITM_ITMCD FROM M_ITM
+                              WHERE UPPER(MITM_ITMNM) REGEXP ?
+                          )
                     ) t
                     LEFT JOIN (
                         SELECT SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS fam,
@@ -410,7 +427,7 @@ class InvoiceController extends Controller
             'TDLVORD_INVCD'     => 'g.invcd',
             'TDLVORD_CUSCD'     => 'g.cuscd',
         ];
-        $bindings = [];
+        $bindings = [self::SERVICE_ITEM_RX];
         if (!empty($request->searchValue)) {
             // Unknown columns fall back to the label, so a caller that searches a column
             // this path does not expose still gets sensible results instead of everything.
@@ -511,6 +528,13 @@ class InvoiceController extends Controller
                   AND d.TDLVORDDETA_ITMCD_ACT NOT IN (
                       SELECT MITM_ITMCD FROM M_ITM WHERE MITM_ITMTYPE = '3'
                   )
+                  -- MITM_ITMTYPE is unreliable across company groups: retail keeps
+                  -- MOBILISASI & DEMOBILISASI and OPERATOR at type 1, jatcv keeps
+                  -- UANG MAKAN at type 1, so 152 picker rows were service lines.
+                  AND d.TDLVORDDETA_ITMCD_ACT NOT IN (
+                      SELECT MITM_ITMCD FROM M_ITM
+                      WHERE UPPER(MITM_ITMNM) REGEXP ?
+                  )
                   AND d.deleted_at IS NULL
                 GROUP BY 1, 3
             ) x
@@ -548,7 +572,7 @@ class InvoiceController extends Controller
             'TDLVORD_INVCD' => 'dh.invcd',
             'TDLVORD_CUSCD' => 'dh.cus',
         ];
-        $bindings = [];
+        $bindings = [self::SERVICE_ITEM_RX];
         if (!empty($request->searchValue)) {
             $col = $searchable[$request->searchBy] ?? 'x.fam';
             $sql .= " AND {$col} LIKE ?";

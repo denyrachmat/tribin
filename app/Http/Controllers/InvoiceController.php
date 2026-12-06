@@ -461,6 +461,7 @@ class InvoiceController extends Controller
                 dh.type         AS TDLVORD_TYPE,
                 dh.splitj       AS TDLVOR_ISSPLITSJ,
                 x.slocd         AS TDLVORDDETA_SLOCD,
+                COALESCE(r.RCV_QT, 0) AS RCV_QT,
                 s.TSLO_SLOCD    AS TSLO_SLOCD,
                 c.MCUS_CUSNM    AS MCUS_CUSNM,
                 i.MITM_ITMNM    AS ITMNM,
@@ -479,7 +480,13 @@ class InvoiceController extends Controller
                 CASE WHEN x.slocd REGEXP '-[0-9]{3}$' THEN 'Perpanjangan'
                      ELSE 'Baru' END AS JENIS,
                 CONCAT(x.fam, '  —  ', x.slocd, '  ·  ',
-                       DATE_FORMAT(dh.issudt, '%d %b %Y'), '  ·  qty ', x.q,
+                       DATE_FORMAT(dh.issudt, '%d %b %Y'), '  ·  ',
+                       -- Show what is left to bring back, not what went out:
+                       -- a partly returned DO would otherwise still show the
+                       -- full dispatched quantity.
+                       CASE WHEN COALESCE(r.RCV_QT, 0) > 0
+                            THEN CONCAT('sisa ', x.q - r.RCV_QT, ' dari ', x.q)
+                            ELSE CONCAT('qty ', x.q) END,
                        -- A split DO hides its pieces behind the family number;
                        -- name them so four identical-looking rows are readable.
                        CASE WHEN x.docs <> x.fam
@@ -557,7 +564,12 @@ class InvoiceController extends Controller
             $row->TOT_DLV = $bucket['q'];
             $row->LABEL = $row->TDLVORD_DLVCD . '  —  ' . $row->TDLVORDDETA_SLOCD
                 . '  ·  ' . date('d M Y', strtotime($row->TDLVORD_ISSUDT))
-                . '  ·  ' . count($items) . ' item  ·  ' . implode(', ', $items)
+                . '  ·  ' . ($bucket['back'] > 0
+                    ? 'sisa ' . ($bucket['q'] - $bucket['back']) . ' dari ' . $bucket['q']
+                    : (count($items) === 1
+                        ? 'qty ' . $bucket['q']
+                        : count($items) . ' item'))
+                . '  ·  ' . implode(', ', $items)
                 . (count($docs) > 1 ? '  ·  dok ' . implode(', ', $docs) : '');
             $out[] = $row;
             $bucket = null;
@@ -588,10 +600,11 @@ class InvoiceController extends Controller
 
             if ($row->JENIS !== 'Perpanjangan') {
                 if ($bucket === null) {
-                    $bucket = ['row' => $row, 'items' => [], 'docs' => [], 'q' => 0];
+                    $bucket = ['row' => $row, 'items' => [], 'docs' => [], 'q' => 0, 'back' => 0];
                 }
                 $bucket['items'][] = trim((string) $row->ITMCD);
                 $bucket['q'] += (float) $row->TOT_DLV;
+                $bucket['back'] += (float) ($row->RCV_QT ?? 0);
                 $doc = null;
                 if (preg_match('/\bdok\s+(\S+)/', $row->LABEL, $m)) {
                     $doc = $m[1];

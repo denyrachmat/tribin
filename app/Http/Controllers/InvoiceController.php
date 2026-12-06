@@ -1514,10 +1514,25 @@ class InvoiceController extends Controller
         if ($request->has('dlvdet') && count($request->dlvdet) > 0) {
             $dataDet = $request->dlvdet;
         } else {
+            // Caller boleh mengirim TDLVORD_DLVCD sudah base64 atau masih polos
+            // (invoiceView.vue mengirim polos). Meng-encode ulang nilai yang
+            // sudah base64 membuat decode di dalam gagal, $dataDet kosong, dan
+            // PDF keluar blank tanpa error.
+            $rawDlv = (string) $request->TDLVORD_DLVCD;
+            $decDlv = base64_decode($rawDlv, true);
+            if ($decDlv !== false && $decDlv !== '' && preg_match('/^[\x20-\x7E]+$/', $decDlv)) {
+                $rawDlv = $decDlv;
+            }
+            $rawSlo = (string) $request->TSLO_SLOCD;
+            $decSlo = base64_decode($rawSlo, true);
+            if ($decSlo !== false && $decSlo !== '' && preg_match('/^[\x20-\x7E]+$/', $decSlo)) {
+                $rawSlo = $decSlo;
+            }
+
             $dataDet = $this->dataDetail(
-                base64_encode($request->TDLVORD_DLVCD),
-                base64_encode($request->TSLO_SLOCD),
-                base64_encode($request->TDLVORD_CONDGRP),
+                base64_encode($rawDlv),
+                base64_encode($rawSlo),
+                base64_encode((string) $request->TDLVORD_CONDGRP),
                 [
                     'isDlvDet' => true,
                     'isDlvAcc' => false,

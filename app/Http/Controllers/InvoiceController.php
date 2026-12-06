@@ -492,22 +492,32 @@ class InvoiceController extends Controller
                        CASE WHEN x.docs <> x.fam
                             THEN CONCAT('  ·  dok ', x.docs) ELSE '' END) AS LABEL
             FROM (
-                SELECT SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) AS fam,
-                       MAX(TDLVORDDETA_DLVCD) AS docs,
-                       TDLVORDDETA_ITMCD_ACT AS act,
-                       SUM(TDLVORDDETA_ITMQT) AS q,
-                       MAX(TDLVORDDETA_SLOCD) AS slocd
-                FROM T_DLVORDDETA
-                WHERE RTRIM(COALESCE(TDLVORDDETA_ITMCD_ACT, '')) <> ''
+                -- A sales DO is split into /1../5, so its family is the part
+                -- before the slash. Type 4/5 documents are their own family and
+                -- carry slashes of their own (JAT/SRV/26/01/19/0010): cutting
+                -- those at the first slash collapsed all 197 service DOs into a
+                -- single JAT group. Same rule as the flat picker above.
+                SELECT CASE WHEN h.TDLVORD_TYPE IN (4, 5)
+                            THEN d.TDLVORDDETA_DLVCD
+                            ELSE SUBSTRING_INDEX(d.TDLVORDDETA_DLVCD, '/', 1) END AS fam,
+                       MAX(d.TDLVORDDETA_DLVCD) AS docs,
+                       d.TDLVORDDETA_ITMCD_ACT AS act,
+                       SUM(d.TDLVORDDETA_ITMQT) AS q,
+                       MAX(d.TDLVORDDETA_SLOCD) AS slocd
+                FROM T_DLVORDDETA d
+                INNER JOIN T_DLVORDHEAD h ON h.TDLVORD_DLVCD = d.TDLVORDDETA_DLVCD
+                WHERE RTRIM(COALESCE(d.TDLVORDDETA_ITMCD_ACT, '')) <> ''
                   -- Service items never come back to the warehouse.
-                  AND TDLVORDDETA_ITMCD_ACT NOT IN (
+                  AND d.TDLVORDDETA_ITMCD_ACT NOT IN (
                       SELECT MITM_ITMCD FROM M_ITM WHERE MITM_ITMTYPE = '3'
                   )
-                  AND deleted_at IS NULL
+                  AND d.deleted_at IS NULL
                 GROUP BY 1, 3
             ) x
             JOIN (
-                SELECT SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1) AS fam,
+                SELECT CASE WHEN TDLVORD_TYPE IN (4, 5)
+                            THEN TDLVORD_DLVCD
+                            ELSE SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1) END AS fam,
                        MAX(TDLVORD_CUSCD)    AS cus,
                        MAX(TDLVORD_BRANCH)   AS branch,
                        MAX(TDLVORD_ISSUDT)   AS issudt,

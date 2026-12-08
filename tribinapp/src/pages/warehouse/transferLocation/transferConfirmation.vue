@@ -62,15 +62,18 @@
                       type="number"
                       dense
                       filled
+                      :disable="isBarcodeDriven(itm)"
                       :model-value="qtyDisplay(itm)"
                       @update:model-value="(v) => onQtyInput(itm, v)"
                     />
                   </q-item-label>
-                  <q-item-label caption>Transfer Qty</q-item-label>
+                  <q-item-label caption>
+                    {{ isBarcodeDriven(itm) ? 'Transfer Qty (sum of barcodes)' : 'Transfer Qty' }}
+                  </q-item-label>
                 </q-item-section>
 
-                <!-- Stock moves barcode by barcode: the total above is split
-                     across the barcode rows below, in the order shown. -->
+                <!-- Stock moves barcode by barcode: the total above is the sum of
+                     the quantities entered against each barcode below. -->
                 <q-item-section side v-if="isCgTransfer && (itm.BARCODES || []).length > 0">
                   <q-btn
                     flat
@@ -223,55 +226,21 @@ const toggleBarcodes = (idx) => {
   openBarcodes.value = { ...openBarcodes.value, [idx]: !openBarcodes.value[idx] };
 };
 
-// A cross-CG move is driven by the per-barcode quantities, so its Transfer Qty is
-// typed as one total and split across the barcode rows. A same-CG (loc) move has
-// no barcode rows to enter against, so there the field stays a plain quantity.
+// A cross-CG move is driven entirely by the per-barcode quantities, so its
+// Transfer Qty is a read-only total. A same-CG (loc) move has no barcode rows to
+// enter against, so there the field stays editable as it always was.
 const isBarcodeDriven = (itm) =>
   isCgTransfer.value && (itm.BARCODES || []).length > 0;
 
 const barcodeTotal = (itm) =>
   (itm.BARCODES || []).reduce((sum, b) => sum + (Number(b.qty) || 0), 0);
 
-// How much the barcode rows can supply in total; the typed total is clamped to it.
-const barcodeCapacity = (itm) =>
-  (itm.BARCODES || []).reduce(
-    (sum, b) => sum + Math.max(0, Number(b.remaining) || 0),
-    0
-  );
-
-// Fill the rows in display order (the same order the backend consumes them in),
-// never above a row's remaining, and stop once the total is used up.
-const allocateBarcodes = (itm, total) => {
-  let left = total;
-  (itm.BARCODES || []).forEach((b) => {
-    const take = Math.min(left, Math.max(0, Number(b.remaining) || 0));
-    b.qty = take;
-    left -= take;
-  });
-};
-
 const qtyDisplay = (itm) =>
   isBarcodeDriven(itm) ? barcodeTotal(itm) : itm.QTY;
 
+// A same-CG (loc) move still takes its quantity from this field directly.
 const onQtyInput = (itm, val) => {
-  // A same-CG (loc) move still takes its quantity from this field directly.
-  if (!isBarcodeDriven(itm)) {
-    itm.QTY = val;
-    return;
-  }
-
-  let total = Math.max(0, Math.floor(Number(val) || 0));
-  const capacity = barcodeCapacity(itm);
-  if (total > capacity) {
-    total = capacity;
-    $q.notify({
-      color: "orange",
-      message: `Maksimal ${capacity} untuk ${itm.MITM_ITMNM}`,
-    });
-  }
-
-  allocateBarcodes(itm, total);
-  itm.QTY = total;
+  if (!isBarcodeDriven(itm)) itm.QTY = val;
 };
 
 // Keep the item's QTY, which the transfer request sends, equal to what the barcode

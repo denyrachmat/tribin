@@ -17,15 +17,64 @@ use App\Exports\acc\glReportExport;
 
 class AccountingIFController extends Controller
 {
+    // The trait method and this controller's action share the name featureList;
+    // alias the trait one so both exist (the class method wins unaliased).
+    use \App\Traits\accTraits {
+        featureList as accFeatureList;
+    }
+
     protected $dedicatedConnection;
 
     public function __construct()
     {
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthorised request must get a controlled 403 from
+        // featureList, not a 500 before the middleware can reject it.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     public function index() {
         return view('tribinapp_layouts', ['routeApp' => 'accIF']);
+    }
+
+    /**
+     * Server-side proxy for the ACC feature list.
+     *
+     * The API key stays on the server: the browser asks this endpoint, this
+     * endpoint signs the request. cg_code must match the company group the
+     * session is signed into (CGID cookie), otherwise 403 and no outgoing call.
+     */
+    public function featureList(Request $request) {
+        // CGID is written by the SPA as a browser cookie holding the encrypted
+        // company-group payload, and every other method here reads the raw
+        // $_COOKIE value. Keep that single source of truth.
+        $raw = $_COOKIE['CGID'] ?? ($request->cookie('CGID') ?: '');
+
+        try {
+            $authorizedCG = Crypt::decryptString((string) $raw);
+        } catch (\Throwable $e) {
+            return response()->json(['error' => 'Invalid company group session'], 403);
+        }
+
+        $cgCode = (string) $request->query('cg_code', '');
+
+        if ($authorizedCG === '' || $cgCode === '' || !hash_equals($authorizedCG, $cgCode)) {
+            return response()->json(['error' => 'Company group not authorized'], 403);
+        }
+
+        // Never build the tenant connection from user input; use the value
+        // that the CGID cookie vouches for.
+        return $this->featureListProxy($authorizedCG, $cgCode);
+    }
+
+    /**
+     * Thin wrapper so the trait method name (required by the card) does not
+     * collide with this controller action.
+     */
+    private function featureListProxy($conn, $cgCode) {
+        return $this->accFeatureList($conn, $cgCode);
     }
 
     public function searchAPI(Request $request) : Array {

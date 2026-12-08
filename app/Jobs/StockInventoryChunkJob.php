@@ -9,13 +9,14 @@ use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 
 use App\Models\M_ITM;
-use App\Models\C_ITRN;
 use Illuminate\Support\Facades\DB;
 use App\Traits\LocationTraits;
 use Illuminate\Http\Request;
 use App\Http\Controllers\PriceBuyController;
+use App\Http\Controllers\InventoryController;
 use App\Events\StockTakeProgress;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Queue;
 
 class StockInventoryChunkJob implements ShouldQueue
 {
@@ -103,38 +104,35 @@ class StockInventoryChunkJob implements ShouldQueue
                         throw new \RuntimeException('Item not found in M_ITM');
                     }
 
-                    // REPLACE prior STK adjustments for this item+loc in this batch:
-                    // removes old ADJ rows (and their orphaned barcode-detail rows) so a
-                    // re-upload overwrites instead of stacking onto the ledger.
-                    $this->deletePriorAdjustments($stkDocNo, $itemCode, $loc);
+                    // Stage the counted target only - the stock ledger (C_ITRN)
+                    // must not move until the batch is approved. approveStockTake()
+                    // reads these rows, diffs them against live stock and posts
+                    // the ADJ rows.
+                    DB::connection($this->conn)->table('T_STK_STAGE')
+                        ->where('STK_DOCNO', $stkDocNo)
+                        ->where('STK_ITMCD', $itemCode)
+                        ->where('STK_LOC', $loc)
+                        ->where('STK_STATE', 0)
+                        ->delete();
 
-                    // current stock for this item+location = SUM over ALL id_reff rows of V_STOCK_CHECK
-                    $currentQty = (float) DB::connection($this->conn)
-                        ->table('V_STOCK_CHECK')
-                        ->where('CITRN_ITMCD', $itemCode)
-                        ->where('CITRN_LOCCD', $loc)
-                        ->sum('CITRN_ITMQT');
+                    DB::connection($this->conn)->table('T_STK_STAGE')->insert([
+                        'STK_DOCNO' => $stkDocNo,
+                        'STK_HEADID' => (int) $this->id,
+                        'STK_ITMCD' => $itemCode,
+                        'STK_ITMNM' => $row[1] ?? '',
+                        'STK_LOC' => $loc,
+                        'STK_TARGET' => $targetQty,
+                        'STK_PRC_BUY' => $price,
+                        'STK_PRC_SELL' => (float) ($row[4] ?? 0),
+                        'STK_UOM' => $row[6] ?? '',
+                        'STK_BRANCH' => $this->user['branch'] ?? '',
+                        'STK_STATE' => 0,
+                        'created_by' => $this->user['nick_name'] ?? null,
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]);
 
-                    logger(sprintf('StockInventoryChunkJob - Item %s loc %s: current=%s target=%s', $itemCode, $loc, $currentQty, $targetQty));
-
-                    // diff > 0 => surplus, remove from location; diff < 0 => deficit, add to location
-                    $diff = $currentQty - $targetQty;
-
-                    if (abs($diff) > 0.000001) {
-                        $this->createBarcode(
-                            $this->id,
-                            $itemCode,
-                            $this->date,
-                            abs($diff),
-                            $price,
-                            $diff > 0 ? $loc : '',      // fr wh  (source when removing surplus)
-                            $diff > 0 ? 'ADJ-OUT' : '', // fr loc
-                            $diff < 0 ? $loc : '',      // to wh  (destination when adding deficit)
-                            $diff < 0 ? 'ADJ-INC' : '', // to loc
-                            $this->user,
-                            $this->conn
-                        );
-                    }
+                    logger(sprintf('StockInventoryChunkJob - Item %s loc %s: staged target=%s', $itemCode, $loc, $targetQty));
 
                     // Update price beli per item jika ada harga di kolom price
                     if (!empty($row[3]) && $row[3] > 0) {
@@ -181,48 +179,40 @@ class StockInventoryChunkJob implements ShouldQueue
                     ));
                 }
             }
+
+            $this->handoverIfDrained();
         } catch (\Exception $e) {
             logger('StockInventoryChunkJob - Error processing chunk. Date: ' . $this->date . ', ID: ' . $this->id . '. Error: ' . $e->getMessage());
             throw $e;
         }
     }
 
-    protected function deletePriorAdjustments(string $stkDocNo, string $itemCode, string $loc): void
+    /**
+     * Flip the batch header DRAFT -> PENDING_APPROVAL, but only from the chunk
+     * that drains the queue. Several chunks dispatch per upload, so each one
+     * would otherwise hand over a batch whose rows are still streaming.
+     *
+     * The flip itself lives in InventoryController::markStockTakePending() and
+     * is idempotent, so a late second call cannot double-log. Do not add
+     * ApprovalLogTraits here: it would collide with the controller's method.
+     */
+    protected function handoverIfDrained(): void
     {
-        if (empty($stkDocNo) || empty($itemCode)) {
+        if (Queue::size('stockTake') > 0) {
             return;
         }
 
-        $conn = $this->conn;
-
-        $prior = DB::connection($conn)
-            ->table('C_ITRN')
-            ->where('CITRN_DOCNO', $stkDocNo)
-            ->where('CITRN_ITMCD', $itemCode)
-            ->where('CITRN_LOCCD', $loc)
-            ->whereIn('CITRN_FORM', ['ADJ-OUT', 'ADJ-INC', 'SA'])
-            ->get();
-
-        if ($prior->isEmpty()) {
-            return;
+        try {
+            app(InventoryController::class)->markStockTakePending(
+                (string) $this->id,
+                $this->conn,
+                $this->user['nick_name'] ?? null
+            );
+        } catch (\Throwable $e) {
+            // The FE poll (stockTakeProgress) retries the handover; never fail
+            // the chunk over it.
+            logger('StockInventoryChunkJob - handover skipped: ' . $e->getMessage());
         }
-
-        $reffs = $prior->pluck('id_reff')->filter()->unique()->values();
-
-        DB::connection($conn)->transaction(function () use ($conn, $prior, $reffs) {
-            foreach ($prior as $row) {
-                C_ITRN::on($conn)->where('id', $row->id)->delete();
-            }
-
-            if ($reffs->isNotEmpty()) {
-                DB::connection($conn)
-                    ->table('T_RCV_BC_DETAIL')
-                    ->whereIn('TRCVBC_BCCD', $reffs)
-                    ->delete();
-            }
-        });
-
-        logger(sprintf('StockInventoryChunkJob - Replaced %d prior STK row(s) for %s @ %s', $prior->count(), $itemCode, $loc));
     }
 
     public function failed(\Throwable $e): void

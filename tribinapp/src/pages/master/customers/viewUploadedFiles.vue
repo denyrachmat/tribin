@@ -65,7 +65,6 @@ const props = defineProps({
 onMounted(async () => {
   if (props.id) {
     getImage();
-    // linkImg.value = `https://joss.jatpowerindo.co.id/customer/fileNew/${props.id}/${props.storeCols}`;
   }
 });
 

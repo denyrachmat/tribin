@@ -3,7 +3,7 @@
     <div class="row">
       <div class="col">
         <q-table
-          title="Invoice List"
+          :title="pageTitle"
           :rows="rows"
           :columns="columns"
           row-key="name"
@@ -55,9 +55,19 @@
             <q-tr :props="props">
               <q-td v-for="col in props.cols" :key="col.name" :props="props">
                 {{ col.value }}
+                <!-- t_e50f23bf -- how many periods (child DOs) hang under this
+                     base number. One period = no badge, as before. -->
+                <q-badge
+                  v-if="col.name === 'TSLO_SLOCD' && props.row.periods && props.row.periods.length > 1"
+                  color="teal"
+                  class="q-ml-sm"
+                >
+                  {{ props.row.periods.length }}
+                </q-badge>
               </q-td>
               <q-td auto-width>
                 <q-btn
+                  v-if="allow('updateSJ')"
                   flat
                   :color="'red'"
                   icon="list"
@@ -69,6 +79,7 @@
                 </q-btn>
                 {{ props.row.TDLVORD_TYPE }}
                 <q-btn
+                  v-if="allow('gensetHarian')"
                   flat
                   :color="
                     condButton('gensetharian', props.row) || props.loading
@@ -83,9 +94,17 @@
                   "
                   :loading="props.loading"
                 >
+                  <q-badge
+                    v-if="props.row.PRINTCNT_GSH"
+                    color="red"
+                    floating
+                  >
+                    {{ props.row.PRINTCNT_GSH }}
+                  </q-badge>
                   <q-tooltip>Print Form Genset Harian</q-tooltip>
                 </q-btn>
                 <q-btn
+                  v-if="allow('invoice')"
                   flat
                   :color="
                     condButton('invoice', props.row) || props.loading
@@ -98,9 +117,17 @@
                   :disable="condButton('invoice', props.row) || props.loading"
                   :loading="props.loading"
                 >
+                  <q-badge
+                    v-if="props.row.PRINTCNT_INV"
+                    color="red"
+                    floating
+                  >
+                    {{ props.row.PRINTCNT_INV }}
+                  </q-badge>
                   <q-tooltip>Print Invoice</q-tooltip>
                 </q-btn>
                 <q-btn
+                  v-if="allow('receipt')"
                   flat
                   :color="
                     condButton('receipt', props.row) || props.loading
@@ -109,13 +136,21 @@
                   "
                   icon="print"
                   dense
-                  @click="printKwitansi(props.row.TDLVORD_DLVCD)"
+                  @click="printKwitansi(props.row)"
                   :disable="condButton('receipt', props.row) || props.loading"
                   :loading="props.loading"
                 >
+                  <q-badge
+                    v-if="props.row.PRINTCNT_RCT"
+                    color="red"
+                    floating
+                  >
+                    {{ props.row.PRINTCNT_RCT }}
+                  </q-badge>
                   <q-tooltip>Print Receipt</q-tooltip>
                 </q-btn>
                 <q-btn
+                  v-if="allow('sj')"
                   flat
                   :color="
                     condButton('sj', props.row) || props.loading
@@ -124,24 +159,31 @@
                   "
                   icon="print"
                   dense
-                  @click="
-                    onClickPrintSJ(props.row.spk, props.row.TDLVORD_DLVCD)
-                  "
+                  @click="onClickPrintSJ(props.row)"
                   :disable="condButton('sj', props.row) || props.loading"
                   :loading="props.loading"
                 >
+                  <q-badge
+                    v-if="props.row.PRINTCNT_SJ"
+                    color="red"
+                    floating
+                  >
+                    {{ props.row.PRINTCNT_SJ }}
+                  </q-badge>
                   <q-tooltip>Print Surat Jalan</q-tooltip>
                 </q-btn>
                 <q-btn
+                  v-if="allow('updateSJ')"
                   flat
                   :color="props.loading ? 'grey' : 'red'"
-                  icon="delete"
+                  icon="delete_outline"
+                  round
                   dense
                   @click="onCancelInvoice(props.row.TDLVORD_DLVCD)"
                   :disable="props.loading"
                   :loading="props.loading"
                 >
-                  <q-tooltip>Print Surat Jalan</q-tooltip>
+                  <q-tooltip>Cancel Transaction</q-tooltip>
                 </q-btn>
               </q-td>
             </q-tr>
@@ -156,13 +198,39 @@
   </div>
 </template>
 <script setup>
-import { onMounted, ref } from "vue";
+import { onMounted, ref, computed } from "vue";
+import { useRoute } from "vue-router";
 import { api, api_web } from "boot/axios";
 import { useQuasar } from "quasar";
 
 import updateSJ from "./updateSJ.vue";
+import periodPick from "./periodPick.vue";
+import cancelPick from "./cancelPick.vue";
 
 const $q = useQuasar();
+const route = useRoute();
+
+// Route may carry `invoice/:title/:datas` (base64 JSON: {"btlList":[...]}) to
+// limit which action buttons are shown. See menu URLs BCCA / BCCE.
+const pageTitle = computed(() => route.params.title || "Invoice List");
+const btl = computed(() => {
+  const raw = route.params.datas;
+  if (raw == null || raw === "") return {};
+  const str = Array.isArray(raw) ? raw.join("/") : String(raw);
+  let decoded;
+  try {
+    decoded = decodeURIComponent(str);
+  } catch {
+    decoded = str;
+  }
+  try {
+    return JSON.parse(atob(decoded));
+  } catch {
+    return {};
+  }
+});
+// true when the payload does not restrict buttons, or lists this key
+const allow = (key) => !btl.value.btlList || btl.value.btlList.includes(key);
 
 const rows = ref([]);
 const columns = ref([
@@ -289,10 +357,47 @@ const getConfirmedData = async (paginate = {}) => {
     });
 };
 
+// t_e50f23bf -- a base DO with more than one period (= more than one child DO)
+// must ask WHICH period to print, because each child carries its own invoice
+// number and its own amount. A single-period doc keeps the old one-click path.
+// cb menerima OBJEK periode, bukan satu nomor: pada Split SJ nomor untuk
+// invoice (dlvcd, satu anak) berbeda dari nomor untuk Surat Jalan (sj_doc,
+// nomor dasar yang mencetak semua anaknya sekaligus).
+const pickPeriod = (row, cb) => {
+  const periods = row.periods || [];
+  if (periods.length <= 1) {
+    cb(
+      periods.length === 1
+        ? periods[0]
+        : { dlvcd: row.TDLVORD_DLVCD, sj_doc: row.TDLVORD_DLVCD }
+    );
+    return;
+  }
+
+  // Split SJ: semua anak berbagi SATU nomor invoice, dan backend sudah mencetak
+  // baris semua anak sekaligus. Menanyakan periode di sini hanya menghasilkan
+  // N kali cetak dengan nomor invoice sama (dulu: invoice ikut ter-split).
+  // Dialog hanya relevan bila nomor invoice-nya memang berbeda (perpanjangan).
+  const invcds = [...new Set(periods.map((p) => p.invcd).filter(Boolean))];
+  if (invcds.length === 1) {
+    cb(periods[0]);
+    return;
+  }
+
+  $q.dialog({
+    component: periodPick,
+    componentProps: { periods },
+  }).onOk((i) => cb(periods[i]));
+};
+
 const printInvoice = async (val) => {
+  pickPeriod(val, (p) => printInvoiceDoc(val, p.dlvcd));
+};
+
+const printInvoiceDoc = async (row, doc) => {
   loading.value = true;
   await api_web
-    .post("invoices/printInvoice", val)
+    .post("invoices/printInvoice", { ...row, TDLVORD_DLVCD: doc })
     .then((response) => {
       loading.value = false;
       let pdfWindow = window.open("");
@@ -307,7 +412,11 @@ const printInvoice = async (val) => {
     });
 };
 
-const printKwitansi = async (val) => {
+const printKwitansi = async (row) => {
+  pickPeriod(row, (p) => printKwitansiDoc(p.dlvcd));
+};
+
+const printKwitansiDoc = async (val) => {
   loading.value = true;
   await api_web
     .get(`invoices/printKwitansi/${btoa(val)}`)
@@ -325,10 +434,10 @@ const printKwitansi = async (val) => {
     });
 };
 
-const printSJ = async (val) => {
+const printSJ = async (doc) => {
   loading.value = true;
   await api_web
-    .get(`invoices/printSJ/${btoa(val)}`)
+    .get(`invoices/printSJ/${btoa(doc)}`)
     .then((response) => {
       loading.value = false;
       let pdfWindow = window.open("");
@@ -343,18 +452,21 @@ const printSJ = async (val) => {
     });
 };
 
-const onClickPrintSJ = (spk, val) => {
+const onClickPrintSJ = (row) => {
+  const spk = row.spk;
+  // Split SJ: SATU baris periode, tapi SJ tetap keluar terpisah per anak.
+  // printSJ(nomor dasar) sudah meloop seluruh anaknya di backend.
+  const proceed = () => pickPeriod(row, (p) => printSJ(p.sj_doc || p.dlvcd));
+
   if (!spk || spk.length === 0) {
     $q.dialog({
       title: "Confirmation",
       message: `SPK Not updated yet, are you sure want to print Surat Jalan ?`,
       cancel: true,
       persistent: true,
-    }).onOk(async () => {
-      printSJ(val);
-    });
+    }).onOk(proceed);
   } else {
-    printSJ(val);
+    proceed();
   }
 };
 
@@ -391,24 +503,48 @@ const printDailyGenset = async (val) => {
     });
 };
 
-const onCancelInvoice = (val) => {
-  $q.dialog({
-    title: "Confirmation",
-    message: `Are you sure want to cancel this invoice ?`,
-    cancel: true,
-    persistent: true,
-  }).onOk(async () => {
-    // Call your API to cancel the invoice here
-    loading.value = true;
-    api_web.delete(`invoices/${btoa(val)}`).then((response) => {
-      loading.value = false;
-      $q.notify({
-        type: "positive",
-        message: "Invoice cancelled successfully",
-      });
-      getConfirmedData(pagination.value);
-      loading.value = false;
+const onCancelInvoice = async (val) => {
+  // Ask which SO/SJ of the family goes, never "cancel the whole family":
+  // one click used to clear REC_NO and every serial number of every sibling.
+  loading.value = true;
+  let rows = [];
+  try {
+    rows = (await api_web.get(`invoices/cancel-docs/${btoa(val)}`)).data.data || [];
+  } finally {
+    loading.value = false;
+  }
+
+  const cancellable = rows.filter((r) => r.can_cancel);
+  if (cancellable.length === 0) {
+    $q.notify({
+      color: "negative",
+      message: `${val} belum dikonfirmasi — tidak ada yang bisa dibatalkan.`,
     });
+    return;
+  }
+
+  const docs = await new Promise((resolve) => {
+    $q.dialog({
+      component: cancelPick,
+      componentProps: { rows, docNo: val },
+    })
+      .onOk((v) => resolve(v))
+      .onCancel(() => resolve(null))
+      .onDismiss(() => resolve(null));
   });
+
+  if (!docs || docs.length === 0) return;
+
+  loading.value = true;
+  try {
+    await api_web.delete(`invoices/${btoa(val)}`, { data: { docs } });
+    $q.notify({
+      type: "positive",
+      message: `Konfirmasi dibatalkan: ${docs.join(", ")} — kembali ke Outgoing Confirmation`,
+    });
+  } finally {
+    loading.value = false;
+    getConfirmedData(pagination.value);
+  }
 };
 </script>

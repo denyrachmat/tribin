@@ -23,6 +23,7 @@ const routes = [
       { path: 'outgoing', component: () => import('pages/warehouse/outgoing/outgoingView.vue') },
       { path: 'outgoingConfirm', component: () => import('pages/warehouse/outgoingConfirm/outConfView.vue') },
       { path: 'invoice', component: () => import('pages/warehouse/invoice/invoiceView.vue') },
+      { path: 'invoice/:title/:datas(.*)?', component: () => import('pages/warehouse/invoice/invoiceView.vue') },
       { path: 'incoming', component: () => import('pages/warehouse/incoming/incomingIndex.vue') },
       { path: 'incomingBC', component: () => import('pages/warehouse/incomingBarcode/incomingBarcodeIndex.vue') },
       { path: 'barcodeCreate', component: () => import('pages/warehouse/incomingBarcode/barcodeCreate.vue') },

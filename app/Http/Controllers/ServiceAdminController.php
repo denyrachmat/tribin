@@ -12,6 +12,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Http\File;
 use Illuminate\Support\Facades\Storage;
 use App\Models\CompanyGroup;
+use App\Models\M_TAX;
 
 use App\Models\T_SRV_HEAD;
 use App\Models\T_SRV_DET;
@@ -27,7 +28,12 @@ class ServiceAdminController extends Controller
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
     /**
      * Display a listing of the resource.
@@ -624,12 +630,12 @@ class ServiceAdminController extends Controller
             'data' => $data['data'],
             'total' => $total,
             'isPPN' => $getCompGroups->flg_ppn,
-            'ppn' => ($total * 0.11),
-            // 'terbilang' => $this->numberToSentence($total + ($total * 0.11)),
-            'terbilang' => $this->numberToSentence($getCompGroups->flg_ppn == 1 ? $total + ($total * 0.11) : $total),
+            'ppn' => ($getCompGroups->flg_ppn == 1 ? $total * M_TAX::ppnRate() : 0),
+            'terbilang' => $this->numberToSentence($getCompGroups->flg_ppn == 1 ? $total + ($total * M_TAX::ppnRate()) : $total),
             'header' => 'JAYA ABADI TEKNIK',
             'subHeader' => 'SALES & RENTAL DIESEL GENSET - FORKLIF - TRAVOLAS - TRUK',
-            'addr' => 'Jl. Tembus Terminal No. 17 KM. 12 Alang-alang Lebar, Palembang-Indonesia'
+            'addr' => 'Jl. Tembus Terminal No. 17 KM. 12 Alang-alang Lebar, Palembang-Indonesia',
+            'ppnLabel' => M_TAX::ppnLabel()
         ]);
 
         return $pdf->stream('invoice.pdf');

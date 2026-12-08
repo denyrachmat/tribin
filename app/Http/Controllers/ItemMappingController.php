@@ -25,9 +25,9 @@ class ItemMappingController extends Controller
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
-        }
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     function index()
@@ -151,7 +151,7 @@ class ItemMappingController extends Controller
         }
 
         // Item must exist in that company's item master
-        $item = M_ITM::on($request->MAP_CG)->where('MITM_ITMCD', $request->MAP_ITMCD)->first();
+        $item = M_ITM::on(\App\Support\CompanyConnection::conn($request->MAP_CG, $this->dedicatedConnection))->where('MITM_ITMCD', $request->MAP_ITMCD)->first();
         if (empty($item)) {
             return response()->json([["Item '{$request->MAP_ITMCD}' does not exist in {$request->MAP_CG}"]], 406);
         }
@@ -184,7 +184,7 @@ class ItemMappingController extends Controller
             return response()->json([['Mapping not found']], 406);
         }
 
-        $item = M_ITM::on($request->MAP_CG)->where('MITM_ITMCD', $request->MAP_ITMCD)->first();
+        $item = M_ITM::on(\App\Support\CompanyConnection::conn($request->MAP_CG, $this->dedicatedConnection))->where('MITM_ITMCD', $request->MAP_ITMCD)->first();
         if (empty($item)) {
             return response()->json([["Item '{$request->MAP_ITMCD}' does not exist in {$request->MAP_CG}"]], 406);
         }

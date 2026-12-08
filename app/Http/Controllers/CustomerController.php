@@ -21,9 +21,9 @@ class CustomerController extends Controller
 
     public function __construct()
     {
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
-        }
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     public function index()
@@ -44,8 +44,9 @@ class CustomerController extends Controller
 
     public function importFromAnotherCompany(Request $request)
     {
+        $from = \App\Support\CompanyConnection::conn($request->fromConnection, $this->dedicatedConnection);
         $currentDBName = DB::connection($this->dedicatedConnection)->getDatabaseName();
-        $RS = DB::connection($request->fromConnection)->table('M_CUS AS A')
+        $RS = DB::connection($from)->table('M_CUS AS A')
             ->select('A.*')
             // ->leftJoin(DB::raw($currentDBName . '.M_CUS AS B COLLATE utf8mb4_unicode_ci'), 'A.MCUS_CUSCD', '=', DB::raw('B.MCUS_CUSCD COLLATE utf8mb4_unicode_ci'))
             ->leftJoin($currentDBName . '.M_CUS as B', function ($join) {
@@ -66,27 +67,40 @@ class CustomerController extends Controller
         }
     }
 
-    public function simpan(Request $request)
+    /**
+     * Rules for Customer Master create. Kept in one method so the required
+     * phone rule can be asserted without touching the database.
+     */
+    protected function simpanRules()
     {
-        $validator = Validator::make($request->all(), [
-            'MCUS_CUSCD' => 'required',
-            'MCUS_CUSCD' => [
-                Rule::unique($this->dedicatedConnection . '.M_CUS', 'MCUS_CUSCD')->where('MCUS_BRANCH', Auth::user()->branch)
-            ],
+        $unique = function ($column) {
+            return Rule::unique($this->dedicatedConnection . '.M_CUS', $column)
+                ->where('MCUS_BRANCH', Auth::user()->branch);
+        };
+
+        return [
+            // MCUS_CUSCD is generated server-side (CUST-0001) and never posted by
+            // the create form, so it stays unique-only: adding 'required' here
+            // would reject every create.
+            'MCUS_CUSCD' => [$unique('MCUS_CUSCD')],
             'MCUS_CUSNM' => 'required',
             'MCUS_CURCD' => 'required',
             'MCUS_TAXREG' => 'required',
             'MCUS_ADDR1' => 'required',
-            'MCUS_TELNO' => 'required',
-            'MCUS_TELNO' => [
-                Rule::unique($this->dedicatedConnection . '.M_CUS', 'MCUS_TELNO')->where('MCUS_BRANCH', Auth::user()->branch)
-            ],
+            // One array per attribute: a second 'MCUS_TELNO' key used to overwrite
+            // 'required', letting a blank phone reach the NOT NULL column.
+            'MCUS_TELNO' => ['required', $unique('MCUS_TELNO')],
             // 'MCUS_PIC_NAME' => 'required',
             // 'MCUS_PIC_TELNO' => 'required',
             'MCUS_TYPE' => 'required',
             // 'MCUS_KTP_FILE' => 'mimes:png,jpg,jpeg,pdf|max:2048',
             // 'MCUS_NPWP_FILE' => 'mimes:png,jpg,jpeg,pdf|max:2048',
-        ], [
+        ];
+    }
+
+    public function simpan(Request $request)
+    {
+        $validator = Validator::make($request->all(), $this->simpanRules(), [
             'MCUS_CUSNM.required' => 'Customer Name cannot be empty !',
             'MCUS_CURCD.required' => 'Customer Curr cannot be empty !',
             // 'MCUS_TAXREG.required' => 'Customer NPWP cannot be empty !',
@@ -147,8 +161,14 @@ class CustomerController extends Controller
         $NewGENID = $LastGENID + 1;
         $NEW_MCUS_CUSCD = 'CUST-' . substr('0000' . $NewGENID, -4);
 
-        M_CUS::on($this->dedicatedConnection)->updateOrCreate([
+        // Keyed on the full (MCUS_CUSCD, MCUS_BRANCH) unique index: matching on
+        // the code alone let this reach a customer of another branch, and had
+        // the table an `id` column it would have overwritten that row's data.
+        // firstOrCreate inserts only when no row of THIS branch holds the code;
+        // it never mutates an existing row.
+        M_CUS::on($this->dedicatedConnection)->firstOrCreate([
             'MCUS_CUSCD' => $NEW_MCUS_CUSCD,
+            'MCUS_BRANCH' => Auth::user()->branch,
         ], [
             'MCUS_CUSCD' => $NEW_MCUS_CUSCD,
             'MCUS_CUSNM' => $request->MCUS_CUSNM,
@@ -202,10 +222,12 @@ class CustomerController extends Controller
             'MCUS_ADDR1',
         ];
 
+        $currentDBName = DB::connection()->getDatabaseName();
+
         $RS = M_CUS::on($this->dedicatedConnection)->select(DB::raw('M_CUS.*'), DB::raw('
             CASE WHEN MGECD1.MGECD_VALUE IS NULL
                 THEN (
-                    SELECT MGECD_VALUE FROM jatpower_tribin.M_GENCODE 
+                    SELECT MGECD_VALUE FROM `' . $currentDBName . '`.M_GENCODE 
                     WHERE MGECD_CODE = "TERM_LIST_DEF" 
                     AND MGECD_ACTIVE = 1 
                     AND MGECD_CG = "' . $this->dedicatedConnection . '" 
@@ -216,7 +238,7 @@ class CustomerController extends Controller
         '))
             ->where($columnMap[$request->searchBy], 'like', '%' . $request->searchValue . '%')
             ->where('MCUS_BRANCH', Auth::user()->branch)
-            ->leftjoin(DB::raw('jatpower_tribin.M_GENCODE AS MGECD1'), function ($join) {
+            ->leftjoin(DB::raw("`{$currentDBName}`.M_GENCODE AS MGECD1"), function ($join) {
                 $join->on('MCUS_CUSCD', '=', 'MGECD1.MGECD_DESC')
                     ->where('MGECD1.MGECD_CODE', '=', 'TERM_LIST_SELECTED')
                     ->where('MGECD1.MGECD_ACTIVE', '=', 1)

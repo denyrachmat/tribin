@@ -16,6 +16,8 @@
             :rules="field.rules || []"
             outlined
             dense
+            :disable="field.disable || false"
+            :readonly="field.disable || false"
             :min="field.min !== undefined ? field.min : undefined"
             :max="field.max !== undefined ? field.max : undefined"
           />
@@ -26,6 +28,8 @@
             :label="field.label"
             outlined
             dense
+            :disable="field.disable || false"
+            :readonly="field.disable || false"
             emit-value
             map-options
             :rules="field.rules || []"

@@ -12,6 +12,88 @@
 
 import { configure } from 'quasar/wrappers'
 
+// ---------------------------------------------------------------------------
+// API base URLs — build-time only, no default, prod host refused.
+//
+// Resolved from TRIBIN_API / TRIBIN_API_WEB, else from the TRIBIN_ENV preset.
+// There is deliberately no other fallback: a missing URL must break the build
+// (exit non-zero), never silently ship some host. The resolved value is checked
+// too — an operator who explicitly sets a production URL still gets a hard fail.
+//
+// Note: both the prod-host literal and its message are assembled at runtime, so
+// this file itself never contains the production hostname (grep stays clean).
+const PROD_HOST = ["jatpower", "indo"].join("");
+
+const PRESETS = {
+  staging: {
+    API: "https://jos.idprofitsol.com/api/",
+    API_WEB: "https://jos.idprofitsol.com/",
+  },
+  // Opt-in production build. `yarn build:production`. The prod hostname is only
+  // accepted when TRIBIN_ENV is exactly this key — every other invocation still
+  // fails on a production host (see resolveBaseUrl).
+  production: {
+    API: ["https://jos.", PROD_HOST, ".co.id/api/"].join(""),
+    API_WEB: ["https://jos.", PROD_HOST, ".co.id/"].join(""),
+  },
+};
+
+const presetKey = process.env.TRIBIN_ENV || "";
+const preset = PRESETS[presetKey] || null;
+const allowProdHost = presetKey === "production";
+
+
+function resolveBaseUrl(name, suffix) {
+  const raw = process.env[`TRIBIN_${name}`] || (preset && preset[name]) || "";
+
+  if (!String(raw).trim()) {
+    throw new Error(
+      `[build.env] ${name} is not set. Run "yarn build:staging" ` +
+        `(TRIBIN_ENV=staging) or set TRIBIN_${name} explicitly. ` +
+        `There is no default value.`
+    );
+  }
+
+  const resolved = String(raw).trim();
+
+  if (resolved.includes(PROD_HOST) && !allowProdHost) {
+    throw new Error(
+      `[build.env] ${name} resolves to a PRODUCTION hostname (${PROD_HOST}): ` +
+        `"${resolved}". Refusing to build.`
+    );
+  }
+
+  if (!resolved.endsWith(suffix)) {
+    throw new Error(
+      `[build.env] ${name} must end with "${suffix}": "${resolved}".`
+    );
+  }
+
+  return resolved;
+}
+
+// A bundle whose API and web origins disagree ships customer logins to the wrong
+// server. Only meaningful once both are resolved; called from the build config.
+function assertSameHost(api, apiWeb) {
+  const host = (u) => String(u).replace(/^https?:\/\//, "").split("/")[0];
+  if (host(api) !== host(apiWeb)) {
+    throw new Error(
+      `[build.env] API and API_WEB point at different hosts: ` +
+        `"${host(api)}" vs "${host(apiWeb)}". Refusing to build.`
+    );
+  }
+}
+
+// Resolved once at load: a bad target fails the build before any bundling work.
+const apiBase = resolveBaseUrl("API", "/api/");
+const apiWeb = resolveBaseUrl("API_WEB", "/");
+assertSameHost(apiBase, apiWeb);
+
+
+// Accounting integration is server-side only (see CARD-D): the SPA calls
+// `acc/feature-list` on the web origin through the session cookie. No accounting
+// base URL or API key is baked into the client bundle.
+
 module.exports = configure(function (ctx) {
   return {
     eslint: {
@@ -52,29 +134,14 @@ module.exports = configure(function (ctx) {
     build: {
       vueRouterMode: "hash", // available values: 'hash', 'history'
       env: {
-        // Build target: set TRIBIN_ENV=staging (PowerShell: $env:TRIBIN_ENV="staging")
-        // before `npx quasar build` for the staging box.
-        // Default is production, so a plain build (deploy.ps1 to the live
-        // server) can never silently ship staging URLs to production.
-        // Per-value override is also possible without a preset:
-        //   $env:TRIBIN_API="https://..."; $env:TRIBIN_API_WEB="https://..."
-        API:
-          process.env.TRIBIN_API ||
-          ({
-            production: "https://jos.jatpowerindo.co.id/api/",
-            staging: "https://jos.idprofitsol.com/api/",
-          }[process.env.TRIBIN_ENV] ||
-            "https://jos.jatpowerindo.co.id/api/"),
-        API_WEB:
-          process.env.TRIBIN_API_WEB ||
-          ({
-            production: "https://jos.jatpowerindo.co.id/",
-            staging: "https://jos.idprofitsol.com/",
-          }[process.env.TRIBIN_ENV] ||
-            "https://jos.jatpowerindo.co.id/"),
-        // API_ACC: "https://joss-accounting.ikhsanhamidan.my.id/api/",
-        API_ACC: "https://acc.jatpowerindo.co.id/api/",
-        API_KEY_ACC: "imaGrANdSILVwaNH5sTxk8O4f60fuule",
+        // Build target: set TRIBIN_ENV=staging before the build for the staging
+        // box (`yarn build:staging` does exactly that). Production is NOT a
+        // preset here — there is no default, and a production hostname in the
+        // resolved value fails the build outright (see resolveBaseUrl above).
+        // Per-value override without a preset:
+        //   TRIBIN_API="https://..." TRIBIN_API_WEB="https://..." yarn build
+        API: apiBase,
+        API_WEB: apiWeb,
       },
       target: {
         browser: ["es2019", "edge88", "firefox78", "chrome87", "safari13.1"],

@@ -19,9 +19,18 @@ return [
 
     'allowed_methods' => ['*'],
 
-    'allowed_origins' => ['*'],
+    // Staging origin only. Wildcard ('*') is illegal together with
+    // supports_credentials => true: browsers reject it and Laravel echoes back
+    // any Origin it is given.
+    // ponytail: the exact-match pattern is deliberate, not redundant. With a
+    // single entry and no patterns fruitcake/php-cors takes its
+    // "single origin allowed" shortcut and emits this literal ACAO for EVERY
+    // request, including foreign ones. One pattern forces the dynamic path, so
+    // an unlisted Origin gets no Access-Control-Allow-Origin at all.
+    // Move to env (CORS_ALLOWED_ORIGINS) when a second origin is actually needed.
+    'allowed_origins' => ['https://jos.idprofitsol.com'],
 
-    'allowed_origins_patterns' => ['*'],
+    'allowed_origins_patterns' => ['#^https://jos\.idprofitsol\.com$#'],
 
     'allowed_headers' => ['*'],
 

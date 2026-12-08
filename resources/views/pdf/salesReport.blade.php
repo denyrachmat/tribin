@@ -87,9 +87,6 @@
 </style>
 
 @php
-  // Berapa baris terakhir yang dipindah untuk ikut approval
-  $TAIL_ROWS = 4;
-
   // ---------- Flatten helper ----------
   $flatten = function ($sectionData) {
     $flat = [];
@@ -105,36 +102,21 @@
     return $flat;
   };
 
-  // ---------- Split helper ----------
-  $splitFlat = function ($flat, $tailN) {
-    $total = count($flat);
-    $take = min($tailN, $total);
-    $head = $take > 0 ? array_slice($flat, 0, $total - $take) : $flat;
-    $tail = $take > 0 ? array_slice($flat, $total - $take) : [];
-    return [$head, $tail];
-  };
-
-  // Flatten BARU & PERPANJANGAN
-  $flatBaru = $flatten($data['BARU'] ?? []);
-  $flatPerpanjangan = $flatten($data['PERPANJANGAN'] ?? []);
-
-  // Split keduanya
-  [$baruHead, $baruTail] = $splitFlat($flatBaru, $TAIL_ROWS);
-  [$perpanjanganHead, $perpanjanganTail] = $splitFlat($flatPerpanjangan, $TAIL_ROWS);
-
   // Column count lives in one place: every group-title / section / grand-total
   // colspan depends on it, and a hand-edited number drifts the moment a column is
-  // added. 15 while the Cabang column is shown, otherwise 14.
+  // added. 16 while the Cabang column is shown, otherwise 15.
   $showBranchColumn = $showBranchColumn ?? false;
-  $COLS = 14 + ($showBranchColumn ? 1 : 0);
+  $COLS = 15 + ($showBranchColumn ? 1 : 0);
 
   // Helper render list rows (flat). Closures do not inherit the enclosing scope, so
-  // anything read inside must be passed in explicitly.
-  $renderFlatRows = function ($rows) use ($showBranchColumn, $COLS) {
+  // anything read inside must be passed in explicitly. $catSubs is the controller's
+  // $meta['catsub'][SECTION] rollup: the blade prints *_fmt only, never sums money.
+  $renderFlatRows = function ($rows, $catSubs = []) use ($showBranchColumn, $COLS) {
     $prevCat = null;
     $prevUsage = null;
+    $last = count($rows) - 1;
 
-    foreach ($rows as $item) {
+    foreach ($rows as $i => $item) {
       $cat = $item['cat'];
       $usage = $item['usage'];
       $r = $item['r'];
@@ -159,6 +141,7 @@
       echo '<td class="cell text-left">' . e($r['operator_name'] ?? '') . '</td>';
       echo '<td class="cell text-left">' . e($r['MCUS_CUSNM'] ?? '') . '</td>';
       echo '<td class="cell nowrap text-right">' . e($r['qty_fmt'] ?? 'Rp 0') . '</td>';
+      echo '<td class="cell nowrap text-right">' . e($r['disc_fmt'] ?? 'Rp 0') . '</td>';
       echo '<td class="cell nowrap text-right">' . e($r['tax_fmt'] ?? 'Rp 0') . '</td>';
       echo '<td class="cell nowrap text-right">' . e($r['total_fmt'] ?? 'Rp 0') . '</td>';
       echo '<td class="cell text-left">' . e($r['payment_status'] ?? '') . '</td>';
@@ -166,6 +149,20 @@
       echo '<td class="cell nowrap text-left">' . e($r['period_fr_fmt'] ?? '-') . '</td>';
       echo '<td class="cell nowrap text-left">' . e($r['period_to_fmt'] ?? '-') . '</td>';
       echo '</tr>';
+
+      // Per-category subtotal: after the category's last data row, before the next
+      // category's title. Same row shape as Grand Total (8:7 label, 4 money, 4 spacer).
+      if ($i === $last || $rows[$i + 1]['cat'] !== $cat) {
+        $cs = $catSubs[$cat] ?? [];
+        echo '<tr>';
+        echo '<td class="cell-bold text-left" colspan="' . ($showBranchColumn ? 8 : 7) . '">Subtotal ' . e($cat) . '</td>';
+        echo '<td class="cell-bold nowrap text-right">' . e($cs['qty_fmt'] ?? 'Rp 0') . '</td>';
+        echo '<td class="cell-bold nowrap text-right">' . e($cs['disc_fmt'] ?? 'Rp 0') . '</td>';
+        echo '<td class="cell-bold nowrap text-right">' . e($cs['tax_fmt'] ?? 'Rp 0') . '</td>';
+        echo '<td class="cell-bold nowrap text-right">' . e($cs['total_fmt'] ?? 'Rp 0') . '</td>';
+        echo '<td colspan="4"></td>';
+        echo '</tr>';
+      }
 
       $prevCat = $cat;
       $prevUsage = $usage;
@@ -185,6 +182,7 @@
     echo '<th class="cell">Operator</th>';
     echo '<th class="cell">Perusahaan</th>';
     echo '<th class="cell nowrap">Jumlah</th>';
+    echo '<th class="cell nowrap">Disc</th>';
     echo '<th class="cell nowrap">Pajak</th>';
     echo '<th class="cell nowrap">Total</th>';
     echo '<th class="cell nowrap">Status Bayar</th>';
@@ -222,7 +220,31 @@
 
 <hr>
 
-{{-- ===================== BARU ===================== --}}
+{{-- ===================== BRANCH GROUPS ===================== --}}
+{{-- Satu grup per cabang saat "Semua Cabang" (masing-masing mulai halaman baru),
+     atau satu grup tanpa label saat satu cabang difilter. Header perusahaan di
+     atas tidak diulang; APPROVAL tetap sekali di akhir. --}}
+@php $firstGroup = true; @endphp
+@foreach(($branchGroups ?? []) as $g)
+  @php
+    $gData = $g['data'] ?? [];
+    $gMeta = $g['meta'] ?? [];
+    $flatBaru = $flatten($gData['BARU'] ?? []);
+    $flatPerpanjangan = $flatten($gData['PERPANJANGAN'] ?? []);
+    // Grup tanpa baris tidak menghasilkan halaman kosong.
+    $hasRows = count($flatBaru) > 0 || count($flatPerpanjangan) > 0;
+  @endphp
+
+  @continue(!$hasRows)
+
+  {{-- Page break sits on the label itself: Dompdf honours page-break-before on a
+       non-empty block. A group with no label only happens when a single branch is
+       filtered, i.e. the one-group case, so nothing is printed for it. --}}
+  @if(!empty($g['label']))
+    <div style="font-weight: bold; font-size: 14px; padding: 8px 0;{{ $firstGroup ? '' : ' page-break-before: always;' }}">Cabang: {{ $g['label'] }}</div>
+  @endif
+  @php $firstGroup = false; @endphp
+
 @if(count($flatBaru) > 0)
   <table class="tg">
     <thead>
@@ -247,6 +269,7 @@
         <th class="cell">Operator</th>
         <th class="cell">Perusahaan</th>
         <th class="cell nowrap">Jumlah</th>
+        <th class="cell nowrap">Disc</th>
         <th class="cell nowrap">Pajak</th>
         <th class="cell nowrap">Total</th>
         <th class="cell nowrap">Status Bayar</th>
@@ -257,13 +280,14 @@
     </thead>
 
     <tbody>
-      @php $renderFlatRows($flatBaru); @endphp
+      @php $renderFlatRows($flatBaru, $gMeta['catsub']['BARU'] ?? []); @endphp
 
       <tr>
         <td class="cell-bold text-left" colspan="{{ $showBranchColumn ? 8 : 7 }}">Grand Total</td>
-        <td class="cell-bold nowrap text-right">{{ $meta['BARU']['grand']['qty_fmt'] }}</td>
-        <td class="cell-bold nowrap text-right">{{ $meta['BARU']['grand']['tax_fmt'] }}</td>
-        <td class="cell-bold nowrap text-right">{{ $meta['BARU']['grand']['total_fmt'] }}</td>
+        <td class="cell-bold nowrap text-right">{{ $gMeta['BARU']['grand']['qty_fmt'] }}</td>
+        <td class="cell-bold nowrap text-right">{{ $gMeta['BARU']['grand']['disc_fmt'] ?? 'Rp 0' }}</td>
+        <td class="cell-bold nowrap text-right">{{ $gMeta['BARU']['grand']['tax_fmt'] }}</td>
+        <td class="cell-bold nowrap text-right">{{ $gMeta['BARU']['grand']['total_fmt'] }}</td>
         <td colspan="4"></td>
       </tr>
     </tbody>
@@ -295,6 +319,7 @@
         <th class="cell">Operator</th>
         <th class="cell">Perusahaan</th>
         <th class="cell nowrap">Jumlah</th>
+        <th class="cell nowrap">Disc</th>
         <th class="cell nowrap">Pajak</th>
         <th class="cell nowrap">Total</th>
         <th class="cell nowrap">Status Bayar</th>
@@ -305,18 +330,21 @@
     </thead>
 
     <tbody>
-      @php $renderFlatRows($flatPerpanjangan); @endphp
+      @php $renderFlatRows($flatPerpanjangan, $gMeta['catsub']['PERPANJANGAN'] ?? []); @endphp
 
       <tr>
         <td class="cell-bold text-left" colspan="{{ $showBranchColumn ? 8 : 7 }}">Grand Total</td>
-        <td class="cell-bold nowrap text-right">{{ $meta['PERPANJANGAN']['grand']['qty_fmt'] }}</td>
-        <td class="cell-bold nowrap text-right">{{ $meta['PERPANJANGAN']['grand']['tax_fmt'] }}</td>
-        <td class="cell-bold nowrap text-right">{{ $meta['PERPANJANGAN']['grand']['total_fmt'] }}</td>
+        <td class="cell-bold nowrap text-right">{{ $gMeta['PERPANJANGAN']['grand']['qty_fmt'] }}</td>
+        <td class="cell-bold nowrap text-right">{{ $gMeta['PERPANJANGAN']['grand']['disc_fmt'] ?? 'Rp 0' }}</td>
+        <td class="cell-bold nowrap text-right">{{ $gMeta['PERPANJANGAN']['grand']['tax_fmt'] }}</td>
+        <td class="cell-bold nowrap text-right">{{ $gMeta['PERPANJANGAN']['grand']['total_fmt'] }}</td>
         <td colspan="4"></td>
       </tr>
     </tbody>
   </table>
 @endif
+
+@endforeach
 
 
 {{-- ===================== APPROVAL (SELALU TAMPIL) ===================== --}}

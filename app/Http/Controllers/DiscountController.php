@@ -26,9 +26,9 @@ class DiscountController extends Controller
     {
         date_default_timezone_set('Asia/Jakarta');
 
-        if (isset($_COOKIE['CGID']) && $_COOKIE['CGID'] !== '-') {
-            $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
-        }
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     /** Customer discount screen. */
@@ -68,7 +68,11 @@ class DiscountController extends Controller
         $gross = (float) $request->input('gross', 0);
         $cuscd = (string) $request->input('MCUS_CUSCD', '');
         $itmcd = $request->input('MITM_ITMCD');
-        $branch = $request->input('branch');
+        // The branch comes from the session, never the request: SetActiveBranch
+        // normalises and re-validates Auth::user()->branch every request, whereas a
+        // posted branch was not checked at all - and passing nothing made
+        // discResolveForLine's branch filter a silent no-op (every branch's rows applied).
+        $branch = optional(Auth::user())->branch ?: null;
 
         $discounts = $this->discResolveForLine($conn, $cuscd, $itmcd, $branch);
 

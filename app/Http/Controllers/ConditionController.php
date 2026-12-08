@@ -20,7 +20,12 @@ class ConditionController extends Controller
 
     public function __construct()
     {
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     public function index()
@@ -76,8 +81,9 @@ class ConditionController extends Controller
 
     public function importFromAnotherCompany(Request $request)
     {
+        $from = \App\Support\CompanyConnection::conn($request->fromConnection, $this->dedicatedConnection);
         $currentDBName = DB::connection($this->dedicatedConnection)->getDatabaseName();
-        $RS = DB::connection($request->fromConnection)->table('M_CONDITIONS AS A')
+        $RS = DB::connection($from)->table('M_CONDITIONS AS A')
             ->select('A.MCONDITION_DESCRIPTION', 'A.MCONDITION_ORDER_NUMBER', 'A.MCONDITION_BRANCH')
             ->leftJoin($currentDBName . '.M_CONDITIONS AS B', 'A.MCONDITION_DESCRIPTION', '=', 'B.MCONDITION_DESCRIPTION')
             ->where('A.MCONDITION_BRANCH', Auth::user()->branch)

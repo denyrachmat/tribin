@@ -24,9 +24,9 @@ class ApprovalHistoryController extends Controller
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
-        }
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     public function historyPage()

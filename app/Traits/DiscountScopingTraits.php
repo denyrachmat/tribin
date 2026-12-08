@@ -18,18 +18,124 @@ use Illuminate\Support\Facades\Validator;
  */
 trait DiscountScopingTraits
 {
-    /** Resolve the company connection name for the request. */
+    /**
+     * Resolve the company connection name for the request.
+     *
+     * The CGID cookie is the AUTHORITY, not the request body. CGID is
+     * Crypt::encryptString($conn) under APP_KEY, so a forged value cannot be
+     * decrypted; a `conn` field cannot be trusted that way, and it previously won
+     * ($request->input('conn') ?? $cookie), which let any authenticated caller
+     * read and write another company's discount master data by posting a
+     * different connection name.
+     *
+     * A `conn` that AGREES with the cookie is still accepted, so existing callers
+     * keep working; one that disagrees is refused rather than honoured.
+     */
     private function discConnection(?Request $request = null): string
     {
-        $conn = $request->input('conn') ?? $this->dedicatedConnection ?? null;
+        $cookie = $this->dedicatedConnection ?? null;
 
-        if (empty($conn) || $conn === '-') {
+        $posted = $request?->input('conn');
+        $posted = is_string($posted) ? trim($posted) : $posted;
+        if ($posted === '' || $posted === '-') {
+            $posted = null;
+        }
+
+        if ($posted !== null && (string) $cookie !== (string) $posted) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'conn' => ['The requested company connection does not match this session.'],
+            ]);
+        }
+
+        if (empty($cookie) || $cookie === '-') {
             throw \Illuminate\Validation\ValidationException::withMessages([
                 'conn' => ['Company connection is required.'],
             ]);
         }
 
-        return $conn;
+        return (string) $cookie;
+    }
+
+    /**
+     * The customer's rounding preference, defaulted. Null on M_CUS means "use the
+     * default", so the default lives in one place (DiscountCalculator::resolveRounding).
+     */
+    public function discRoundingFor(string $conn, string $cuscd): array
+    {
+        $cus = DB::connection($conn)->table('M_CUS')
+            ->select('MCUS_ROUNDMODE', 'MCUS_ROUNDDP')
+            ->where('MCUS_CUSCD', $cuscd)
+            ->first();
+
+        return DC::resolveRounding(
+            $cus->MCUS_ROUNDMODE ?? null,
+            $cus->MCUS_ROUNDDP ?? null
+        );
+    }
+
+    /**
+     * The SNAPSHOT of one quotation line's discount, ready to persist.
+     *
+     * This is the whole point of the feature: a quotation is a printed document, so
+     * the rates are read ONCE here and copied onto the line. Nothing at render time
+     * reads M_DISC, so editing a master rate later cannot change an issued
+     * quotation.
+     *
+     * @param  float  $gross  price x qty
+     * @return array{amount: float, detail: array, net: float, rounding: array, resolved: array}
+     *         amount   - the rounded total discount (what TQUODETA_DISCAMT stores)
+     *         detail   - the applied parts (what TQUODETA_DISCDETAIL stores as JSON)
+     *         net      - derived, for the caller's convenience: NEVER stored
+     *
+     * detail's per-part amounts sum EXACTLY to `amount`. The engine rounds the total
+     * once, so a part figure (kept at 2dp) can differ from its share of the rounded
+     * total by the rounding itself; that residual is carried on the last part and
+     * recorded on it as `rounding`, so sum(detail.amount) === amount always holds and
+     * the printed total can be explained from the snapshot alone.
+     */
+    public function discSnapshotForLine(
+        string $conn,
+        string $cuscd,
+        ?string $itmcd,
+        float $gross,
+        ?string $branch = null
+    ): array {
+        $resolved = $this->discResolveForLine($conn, $cuscd, $itmcd, $branch);
+        [$mode, $dp] = $this->discRoundingFor($conn, $cuscd);
+
+        $result = DC::forLine($gross, $resolved, $mode, $dp);
+        $amount = DC::roundMoney((float) $result['total'], DC::ROUND_NEAREST, 2);
+
+        $detail = [];
+        foreach ($result['parts'] as $p) {
+            $detail[] = [
+                'code' => $p['code'],
+                'src' => $p['src'],
+                'type' => $p['type'],
+                'value' => $p['value'],
+                'amount' => $p['amount'],
+                // audit-only extras: the base this part was applied to, and how it
+                // combined with what came before it
+                'base' => $p['base'],
+                'mode' => $p['mode'],
+            ];
+        }
+
+        // Carry the single rounding step's residual so the parts reconcile exactly.
+        $residual = DC::roundMoney($amount - array_sum(array_column($detail, 'amount')), DC::ROUND_NEAREST, 2);
+        if (!empty($detail) && abs($residual) > 0.0) {
+            $last = count($detail) - 1;
+            $detail[$last]['amount'] = DC::roundMoney($detail[$last]['amount'] + $residual, DC::ROUND_NEAREST, 2);
+            $detail[$last]['rounding'] = $residual;
+        }
+
+        return [
+            'amount' => $amount,
+            'detail' => $detail,
+            'net' => $result['net'],
+            'rounding' => ['mode' => $mode, 'dp' => $dp],
+            'resolved' => $resolved,
+        ];
     }
 
     /** The discount definitions, keyed by code, from the main database. */
@@ -299,11 +405,89 @@ trait DiscountScopingTraits
     // ------------------------------------------------------------- the resolver
 
     /**
+     * The item CATEGORY behind a line's item reference, accepting a CODE or a NAME.
+     *
+     * Exact CODE match first (MITM_ITMCD); a code is authoritative and short-circuits
+     * - even when its own category is blank - so an item whose code equals another
+     * item's name can never be confused. Only when no code matches is the value
+     * treated as a NAME, matched by exact equality against MITM_ITMNM - never LIKE,
+     * so a prefix cannot pull in a different item.
+     *
+     * A NAME shared by several items yields a category only if every item that
+     * actually HAS one agrees; items with no category (NULL / '' / '-') are ignored
+     * because they cannot carry a category discount either way. When two REAL
+     * categories compete, this returns null and warns: the caller then skips the CAT
+     * part and still applies the customer parts (fail toward "less discount, logged"
+     * rather than "wrong discount, silent").
+     *
+     * Returns null when the item is unknown, uncategorised, or ambiguous.
+     */
+    private function discItemCategory(string $conn, string $itmcd): ?string
+    {
+        // 1. An exact code match is authoritative: the code wins outright, even
+        // when its own category is empty (that means "no category discount",
+        // never "go ask the siblings under this name").
+        $row = DB::connection($conn)->table('M_ITM')
+            ->where('MITM_ITMCD', $itmcd)
+            ->first(['MITM_ITMCAT']);
+
+        if ($row !== null) {
+            $cat = $row->MITM_ITMCAT;
+            return ($cat !== null && $cat !== '' && $cat !== '-') ? (string) $cat : null;
+        }
+
+        // 2. No code matched: treat the value as a NAME, by exact equality.
+        $cats = DB::connection($conn)->table('M_ITM')
+            ->where('MITM_ITMNM', $itmcd)
+            ->whereNotNull('MITM_ITMCAT')
+            ->where('MITM_ITMCAT', '<>', '')
+            ->where('MITM_ITMCAT', '<>', '-')
+            ->distinct()
+            ->pluck('MITM_ITMCAT')
+            ->map(fn ($c) => (string) $c)
+            ->values()
+            ->all();
+
+        if (count($cats) === 1) {
+            return $cats[0];
+        }
+
+        if (count($cats) > 1) {
+            Log::warning('discount: ambiguous item name, category part skipped', [
+                'conn' => $conn,
+                'item' => $itmcd,
+                'categories' => $cats,
+            ]);
+            return null;
+        }
+
+        return null;
+    }
+
+    /**
      * Every discount that applies to a line, ready for DiscountCalculator.
      *
      * Customer discounts come from M_CUS_DISC; category discounts from
      * M_DISC_ITEMCAT matched on M_ITM.MITM_ITMCAT. The customer's MCUS_DISCMODE acts
      * as the default mode for their own rows; an individual row can still override it.
+     *
+     * The line's item arrives in EITHER form and the resolver accepts both, in one
+     * place so both callers (saveAPI, preview-line) are correct: TQUODETA_ITMCD
+     * historically stores the item NAME (thousands of rows; the print path joins
+     * on it), while preview callers pass the item CODE. An exact CODE match is
+     * authoritative and wins outright; otherwise the value is treated as a NAME
+     * and matched by exact equality - never LIKE. LIKE is how the form once
+     * previewed a different item's discount for a shared name.
+     *
+     * A NAME shared by several items resolves to a category only when every
+     * categorised sibling agrees on ONE category. Rows with no category
+     * (NULL / '' / '-') cannot carry a category discount either way, so they do
+     * not make the name ambiguous: 'GENSET 1000 KVA' sits on GENSET items and one
+     * uncategorised sibling, and still resolves to GENSET. A NAME spanning two
+     * REAL categories (measured: 'GENSET 15 KVA' -> GENSET vs POWERLIGHTING)
+     * resolves to NO category - the CAT part is skipped with a Log::warning and
+     * the CUSTOMER parts still apply. A missing category discount is a visible,
+     * reportable discrepancy; a silently wrong one is a mispriced document.
      */
     public function discResolveForLine(string $conn, string $cuscd, ?string $itmcd, ?string $branch = null): array
     {
@@ -312,7 +496,7 @@ trait DiscountScopingTraits
 
         $cat = null;
         if ($itmcd !== null && $itmcd !== '') {
-            $cat = DB::connection($conn)->table('M_ITM')->where('MITM_ITMCD', $itmcd)->value('MITM_ITMCAT');
+            $cat = $this->discItemCategory($conn, $itmcd);
         }
 
         // category-level

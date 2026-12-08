@@ -77,8 +77,12 @@ trait ApprovalLogTraits
 
     /**
      * Append one event. Returns the created row.
+     *
+     * $by lets a queue worker (no session, Auth::check() false) name the actor:
+     * approval_histories.created_by is NOT NULL, so a null there aborts the
+     * insert with SQLSTATE[23000].
      */
-    public function approvalLog($form, $code, $action, $note = null, array $meta = [], $cg = null, $branch = null, $type = null)
+    public function approvalLog($form, $code, $action, $note = null, array $meta = [], $cg = null, $branch = null, $type = null, $by = null)
     {
         $cg = $cg ?: ($this->dedicatedConnection ?? null);
         $branch = $branch ?: (Auth::check() ? Auth::user()->branch : null);
@@ -90,7 +94,7 @@ trait ApprovalLogTraits
         // the action to the legacy single-char vocabulary and never send null.
         // remark is varchar(50) NOT NULL; code is varchar(50).
         $legacyType = ['SUBMITTED' => '1', 'REVISED' => '2', 'APPROVED' => '3'];
-        $by = Auth::check() ? Auth::user()->nick_name : null;
+        $by = $by ?: (Auth::check() ? Auth::user()->nick_name : null);
 
         return ApprovalHistory::on($cg)->create([
             'created_by' => $by,

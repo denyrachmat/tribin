@@ -117,6 +117,7 @@ Route::group(['middleware' => 'cors'], function () {
             Route::put('management-form/{id}', [CompanyGroupController::class, 'updateBranch']);
             Route::get('', [CompanyGroupController::class, 'search']);
             Route::post('', [CompanyGroupController::class, 'save']);
+            Route::put('{id}/tax', [CompanyGroupController::class, 'updateTax']);
             Route::put('{id}', [CompanyGroupController::class, 'update']);
             Route::get('access/{id}', [CompanyGroupController::class, 'loadByNickName']);
             Route::post('access', [CompanyGroupController::class, 'saveAccess']);
@@ -234,6 +235,7 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('getLatestItemServiceCode', [ItemController::class, 'getLatestItemServiceCode']);
             Route::get('deleteItem/{id}', [ItemController::class, 'deleteItem']);
             Route::post('bulkDeleteItem', [ItemController::class, 'bulkDelete']);
+            Route::post('restoreItem', [ItemController::class, 'restoreItem']);
             Route::post('exportExcel', [ItemController::class, 'exportExcel']);
         });
 
@@ -337,6 +339,7 @@ Route::group(['middleware' => 'cors'], function () {
             Route::delete('accessory-items/{id}', [DeliveryController::class, 'deleteAccessoryById']);
             Route::put('accessory-items/{id}', [DeliveryController::class, 'updateAccessoryById']);
             Route::get('unreturned', [DeliveryController::class, 'unreturnedItem']);
+            Route::get('family-docs/{id}', [DeliveryController::class, 'familyDocs']);
 
             Route::delete('{id}', [DeliveryController::class, 'delete']);
         });
@@ -358,6 +361,8 @@ Route::group(['middleware' => 'cors'], function () {
             Route::post('getDataDetail', [InvoiceController::class, 'postDataDetail']);
 
             Route::get('cekInv', [InvoiceController::class, 'cekKwitansiNo']);
+
+            Route::get('cancel-docs/{id}', [InvoiceController::class, 'cancelDocs']);
 
             Route::delete('{id}', [InvoiceController::class, 'cancelInvoice']);
 
@@ -611,6 +616,8 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('checkLastBarcode', [ReceiveController::class, 'checkLastBarcode']);
             Route::get('checkLastBarcode/{id}', [ReceiveController::class, 'checkLastBarcode']);
             Route::post('saveDirectBarcode', [ReceiveController::class, 'saveDirectBarcode']);
+            Route::get('unbarcodedSourcePools', [ReceiveController::class, 'unbarcodedSourcePools']);
+            Route::get('debitOrder/{id}', [ReceiveController::class, 'debitOrder']);
         });
 
         Route::resource('receiveBarcode', ReceiveBarcodeController::class);
@@ -655,6 +662,7 @@ Route::group(['middleware' => 'cors'], function () {
             Route::post('exportGLReport', [AccountingIFController::class, 'exportGLReport']);
             Route::post('exportJournalReport', [AccountingIFController::class, 'exportJournalReport']);
             Route::post('searchAPI', [AccountingIFController::class, 'searchAPI']);
+            Route::get('feature-list', [AccountingIFController::class, 'featureList']);
             Route::get('submitClosing/{date}', [AccountingIFController::class, 'submitClosing']);
 
             Route::resource('journals', AccountingJournalController::class);

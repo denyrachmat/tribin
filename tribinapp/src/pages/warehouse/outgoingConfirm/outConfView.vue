@@ -63,7 +63,11 @@
           <template v-slot:body="props">
             <q-tr :props="props">
               <q-td v-for="col in props.cols" :key="col.name" :props="props">
-                {{ col.value }}
+                <template v-if="col.name === 'TDLVORD_SLOC' && !col.value">
+                  <span class="text-grey-5">—</span>
+                  <q-tooltip>Dokumen ini tidak punya SO</q-tooltip>
+                </template>
+                <template v-else>{{ col.value }}</template>
               </q-td>
               <q-td auto-width>
                 <q-btn
@@ -97,6 +101,13 @@ const columns = ref([
     name: "TDLVORD_DLVCD",
     label: "DO Number",
     field: "TDLVORD_DLVCD",
+    sortable: true,
+    align: "left",
+  },
+  {
+    name: "TDLVORD_SLOC",
+    label: "SO No",
+    field: "TDLVORD_SLOC",
     sortable: true,
     align: "left",
   },

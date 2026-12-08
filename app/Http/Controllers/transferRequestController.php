@@ -24,7 +24,12 @@ class transferRequestController extends Controller
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
     /**
      * Display a listing of the resource.
@@ -452,6 +457,9 @@ class transferRequestController extends Controller
     {
         ini_set('max_execution_time', 600);
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (!in_array($activeRole['code'], ['manager', 'general_manager', 'root'])) {
             return response()->json([
                 'msg' => 'Unauthorized, only Manager/GM/Root can approve this transfer.'

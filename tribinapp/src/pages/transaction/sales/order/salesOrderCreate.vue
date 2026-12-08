@@ -152,7 +152,7 @@
                 emit-value
                 map-options
                 :loading="loading"
-                :disable="forms.TSLO_QUOCD !== ''"
+                :disable="props.isRecreate || forms.TSLO_QUOCD !== ''"
               />
             </div>
           </div>

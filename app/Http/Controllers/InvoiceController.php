@@ -1543,6 +1543,39 @@ class InvoiceController extends Controller
                     'isSlo' => false
                 ]
             )['dlvdet'];
+
+            // Split SJ memecah satu SJ menjadi N head yang SEMUA berbagi satu
+            // TDLVORD_INVCD, dan tiap head hanya menyimpan barisnya sendiri.
+            // Satu nomor invoice = satu dokumen, jadi cetakan invoice harus
+            // memuat baris semua head pemilik nomor itu — bukan satu baris per
+            // anak (yang dulu jadi N lembar bernomor invoice sama).
+            // Dokumen tanpa saudara: loop di bawah tidak berjalan = no-op.
+            $invOf = DB::connection($this->dedicatedConnection)->table('T_DLVORDHEAD')
+                ->where('TDLVORD_DLVCD', $rawDlv)
+                ->where('TDLVORD_BRANCH', Auth::user()->branch)
+                ->value('TDLVORD_INVCD');
+
+            if (!empty($invOf)) {
+                $siblings = DB::connection($this->dedicatedConnection)->table('T_DLVORDHEAD')
+                    ->where('TDLVORD_INVCD', $invOf)
+                    ->where('TDLVORD_BRANCH', Auth::user()->branch)
+                    ->whereIn('TDLVORD_TYPE', [1, 2, 3])
+                    ->where('TDLVORD_DLVCD', '<>', $rawDlv)
+                    ->pluck('TDLVORD_DLVCD');
+
+                foreach ($siblings as $siblingDoc) {
+                    $extra = $this->dataDetail(
+                        base64_encode($siblingDoc),
+                        base64_encode($rawSlo),
+                        base64_encode((string) $request->TDLVORD_CONDGRP),
+                        ['isDlvDet' => true]
+                    )['dlvdet'];
+
+                    foreach ($extra as $extraRow) {
+                        $dataDet[] = $extraRow;
+                    }
+                }
+            }
         }
 
         $taxes = $this->taxesForPrintedDlv($dataDet, $request->TSLO_SLOCD);

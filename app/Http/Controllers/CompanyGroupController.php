@@ -17,10 +17,11 @@ use Illuminate\Support\Facades\Validator;
 use Schema;
 
 use App\Traits\gencodeTraits;
+use App\Traits\ApprovalLogTraits;
 
 class CompanyGroupController extends Controller
 {
-    use gencodeTraits;
+    use gencodeTraits, ApprovalLogTraits;
     protected $dedicatedConnection;
 
     public function __construct()
@@ -105,6 +106,80 @@ class CompanyGroupController extends Controller
         return ['msg' => $affectedRow ? 'OK' : 'No changes'];
     }
 
+    /**
+     * Root-only PPN switch. Deliberately separate from update(): the ordinary
+     * company update path must not be able to carry a privileged tax flag.
+     */
+    function updateTax(Request $request)
+    {
+        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->activeConnection());
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
+        if ($activeRole['code'] !== 'root') {
+            abort(403);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'flg_ppn' => 'nullable|in:0,1',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json($validator->errors(), 406);
+        }
+
+        $RSCompany = CompanyGroup::where('id', base64_decode($request->id))->first();
+        if (empty($RSCompany)) {
+            return response()->json(['message' => 'Company not found'], 404);
+        }
+
+        // Turning the switch off writes 0, never NULL, so the value is explicit.
+        $new = (int) $request->flg_ppn;
+        $old = $RSCompany->flg_ppn;
+
+        CompanyGroup::where('id', $RSCompany->id)->update(['flg_ppn' => $new]);
+
+        if ((int) $old !== $new) {
+            $this->approvalLog(
+                'CG_TAX',
+                $RSCompany->connection,
+                self::APRV_REVISED,
+                note: 'flg_ppn ' . var_export($old, true) . ' -> ' . $new,
+                meta: ['flg_ppn' => ['from' => $old, 'to' => $new], 'by' => Auth::user()->nick_name],
+                cg: $RSCompany->connection
+            );
+        }
+
+        return ['msg' => 'OK', 'flg_ppn' => $new];
+    }
+
+    /**
+     * The active company connection, from the encrypted session cookie only.
+     * Never from a request parameter: a caller who can name a company in the
+     * request must not be able to change which company's policy applies.
+     */
+    private function activeConnection(): ?string
+    {
+        return \App\Support\CompanyConnection::resolve($_COOKIE['CGID'] ?? '');
+    }
+
+    /**
+     * The connection for this request's data queries, or a 400 before any
+     * query runs. Never falls back to the default connection: '-' is a data
+     * sentinel, not a connection name, and the default db belongs to another
+     * company group - reading it would show the wrong tenant's rows.
+     */
+    private function requireDedicatedConnection(): string
+    {
+        $connection = $this->activeConnection();
+
+        if ($connection === null) {
+            abort(400, 'No company group selected. Pick a company group and try again.');
+        }
+
+        return $connection;
+    }
+
     function loadByNickName(Request $request)
     {
         $RS = CompanyGroupAccess::select(["COMPANY_GROUP_ACCESSES.id", "users.nick_name", "users.email", "COMPANY_GROUPS.name", "COMPANY_GROUP_ACCESSES.connection", "roles.description", "role_name"])
@@ -163,17 +238,18 @@ class CompanyGroupController extends Controller
 
     function formAPI()
     {
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = $_COOKIE['CGID'] === '-' ? '-' : Crypt::decryptString($_COOKIE['CGID']);
-        } else {
-            $this->dedicatedConnection = '-';
-        }
+        $this->dedicatedConnection = $this->requireDedicatedConnection();
 
         $SelectedCompany = COMPANY_BRANCH::on($this->dedicatedConnection)->select('*')
             ->where('connection', $this->dedicatedConnection)
             ->where('BRANCH', Auth::user()->branch)
-            ->first()
-            ->toArray();
+            ->first();
+
+        if (empty($SelectedCompany)) {
+            abort(404, 'This company group has no branch record for your branch.');
+        }
+
+        $SelectedCompany = $SelectedCompany->toArray();
 
         $getApprovalList = $this->getGencode(base64_encode('APPROVAL_LIST_MASTER'), '', Crypt::encryptString($this->dedicatedConnection));
 
@@ -194,11 +270,7 @@ class CompanyGroupController extends Controller
 
     function form()
     {
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = $_COOKIE['CGID'] === '-' ? '-' : Crypt::decryptString($_COOKIE['CGID']);
-        } else {
-            $this->dedicatedConnection = '-';
-        }
+        $this->dedicatedConnection = $this->requireDedicatedConnection();
 
         $SelectedCompany = COMPANY_BRANCH::on($this->dedicatedConnection)->select('*')
             ->where('connection', $this->dedicatedConnection)
@@ -212,11 +284,7 @@ class CompanyGroupController extends Controller
 
     function updateBranch(Request $request)
     {
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = $_COOKIE['CGID'] === '-' ? '-' : Crypt::decryptString($_COOKIE['CGID']);
-        } else {
-            $this->dedicatedConnection = '-';
-        }
+        $this->dedicatedConnection = $this->requireDedicatedConnection();
         if ($request->id === '-') {
             $ResponseDB = COMPANY_BRANCH::on($this->dedicatedConnection)->create([
                 'created_by' => Auth::user()->nick_name,
@@ -270,11 +338,7 @@ class CompanyGroupController extends Controller
 
     function savePaymentAccount(Request $request)
     {
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = $_COOKIE['CGID'] === '-' ? '-' : Crypt::decryptString($_COOKIE['CGID']);
-        } else {
-            $this->dedicatedConnection = '-';
-        }
+        $this->dedicatedConnection = $this->requireDedicatedConnection();
 
         $validator = Validator::make($request->all(), [
             'bank_name' => 'required',
@@ -302,11 +366,7 @@ class CompanyGroupController extends Controller
 
     function deletePaymentAccountCompanyBranch(Request $request)
     {
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = $_COOKIE['CGID'] === '-' ? '-' : Crypt::decryptString($_COOKIE['CGID']);
-        } else {
-            $this->dedicatedConnection = '-';
-        }
+        $this->dedicatedConnection = $this->requireDedicatedConnection();
 
         BranchPaymentAccount::on($this->dedicatedConnection)->where('id', $request->id)
             ->update([
@@ -318,11 +378,7 @@ class CompanyGroupController extends Controller
 
     function getPaymentAccountCompanyBranch()
     {
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = $_COOKIE['CGID'] === '-' ? '-' : Crypt::decryptString($_COOKIE['CGID']);
-        } else {
-            $this->dedicatedConnection = '-';
-        }
+        $this->dedicatedConnection = $this->requireDedicatedConnection();
         $Accounts = BranchPaymentAccount::on($this->dedicatedConnection)
             ->where('BRANCH', Auth::user()->branch)
             ->with('coa')
@@ -334,11 +390,7 @@ class CompanyGroupController extends Controller
 
     function sendAccToCOA(Request $request)
     {
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = $_COOKIE['CGID'] === '-' ? '-' : Crypt::decryptString($_COOKIE['CGID']);
-        } else {
-            $this->dedicatedConnection = '-';
-        }
+        $this->dedicatedConnection = $this->requireDedicatedConnection();
 
         $validator = Validator::make($request->all(), [
             'bank_account_number' => 'required',
@@ -364,13 +416,48 @@ class CompanyGroupController extends Controller
 
     function getNowCG()
     {
-        return Crypt::decryptString($_COOKIE['CGID']);
+        return \App\Support\CompanyConnection::resolve($_COOKIE['CGID'] ?? '');
     }
+
+    /**
+     * Master tables this endpoint is allowed to copy. It is a destructive copy
+     * between company databases, so the request must never name a table: only
+     * assignConditions.vue calls this, with exactly these two.
+     */
+    private const TRANSFERABLE_TABLES = ['M_COND_GROUP', 'M_CONDITIONS'];
 
     function transferData(Request $request)
     {
+        // Root-only, and before anything touches a connection. The role lives
+        // in COMPANY_GROUP_ACCESSES for the active CG, not on the user row.
+        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->activeConnection());
+
+        // The resolver logs the identity out and hands back a redirect when the
+        // cookie names a CG it has no access row for. Return it; never read
+        // ['code'] off it (updateTax() above has that latent bug).
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
+
+        if ($activeRole['code'] !== 'root') {
+            abort(403);
+        }
+
+        $table = $request->table;
+
+        if (!is_string($table) || !in_array($table, self::TRANSFERABLE_TABLES, true)) {
+            return response()->json([["Table {$table} is not transferable !"]], 406);
+        }
+
+        $connections = config('database.connections');
+
+        foreach ([$request->frCG, $request->toCG] as $connection) {
+            if (!is_string($connection) || !array_key_exists($connection, $connections)) {
+                return response()->json([["Unknown database connection !"]], 406);
+            }
+        }
+
         $tableFrom = DB::connection($request->frCG)->table($request->table);
-        $tableTo = DB::connection($request->toCG)->table($request->table);
 
         if (empty((clone $tableFrom)->first())) {
             return response()->json([["Table {$request->table} data is empty on origin db !"]], 406);
@@ -380,11 +467,18 @@ class CompanyGroupController extends Controller
             return response()->json([["Table {$request->table} not found on destination db !"]], 406);
         }
 
-        (clone $tableTo)->truncate();
+        $rows = json_decode(json_encode((clone $tableFrom)->get()), true);
 
-        foreach (json_decode(json_encode((clone $tableFrom)->get()), true) as $key => $value) {
-            (clone $tableTo)->insert($value);
-        }
+        // delete(), not truncate(): truncate is DDL and cannot be rolled back.
+        // Wrapped so a failing insert leaves the destination as it was.
+        DB::connection($request->toCG)->transaction(function () use ($request, $rows) {
+            $tableTo = DB::connection($request->toCG)->table($request->table);
+            (clone $tableTo)->delete();
+
+            foreach ($rows as $value) {
+                (clone $tableTo)->insert($value);
+            }
+        });
 
         return [
             'message' => 'Transfer success'

@@ -37,7 +37,9 @@
             </div>
             <div class="modal-body">
                 <div class="alert alert-info py-2">
-                    The requested <b>Delta</b> is applied exactly as submitted (increase = +, decrease = −).
+                    For <b>Increase</b>/<b>Decrease</b> rows the submitted Delta is applied exactly as requested.
+                    For <b>Adjustment (counted qty)</b> rows the Delta is recomputed from live stock at approval time
+                    (Delta = Counted − Current), so the row lands on the counted quantity.
                     Resulting stock cannot go negative. Batches over {{ number_format($postLimit ?? 3000) }} rows
                     can't be approved in one click (Cloudflare request limit).
                 </div>

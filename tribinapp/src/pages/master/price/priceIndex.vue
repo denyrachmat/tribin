@@ -6,19 +6,21 @@
 
     <div class="row q-pt-md items-center">
       <div class="col">
+        <!-- Branch is locked to the navbar selection (see fetchActiveBranch).
+             Switching branch happens in the shell navbar, which reloads this
+             SPA; prices are per branch (M_ITMBPRICE.MITMBPRC_BRANCH). -->
         <q-select
-          v-model="selectedBranch"
+          :model-value="selectedBranch"
           :options="branchOptions"
-          label="Select Branch"
+          label="Branch (follows the branch selected in the top navbar)"
           outlined
-          clearable
+          disable
+          readonly
           option-label="MBRANCH_NM"
           option-value="BRANCH"
           emit-value
           map-options
-          :loading="loading"
           dense
-          @update:model-value="getGencodeData"
         />
       </div>
       <div class="col-auto q-pl-md">
@@ -239,16 +241,24 @@ const branchOptions = ref([]);
 const globalSettings = ref([]);
 const selectedBranch = ref("");
 
-onMounted(() => {
-  // getPriceList();
+// Request sequencing: getGencodeData() fires two fetches that used to share one
+// `loading` ref, so whichever finished first (the 30 ms gencode call) cleared the
+// spinner while /price/search was still running (~50 s on staging) and the empty
+// table looked like "no data". Each fetch now owns its own sequence number and
+// only the newest response may touch state or the spinner.
+let priceSeq = 0;
+let marginSeq = 0;
 
-  fetchBranches();
-  // getGlobalMargin();
+onMounted(() => {
+  // Branch comes from the navbar selection (session `active_branch`, applied by
+  // SetActiveBranch), never from a picker inside this page.
+  fetchActiveBranch();
 });
 
 const getGencodeData = (branch) => {
   if (!branch) {
     rows.value = [];
+    globalSettings.value = [];
     return;
   }
 
@@ -257,6 +267,7 @@ const getGencodeData = (branch) => {
 };
 
 const getPriceList = () => {
+  const seq = ++priceSeq;
   loading.value = true;
   api_web
     .post(
@@ -281,9 +292,19 @@ const getPriceList = () => {
           }
     )
     .then((response) => {
+      if (seq !== priceSeq) return;
       rows.value = response.data.data;
     })
+    .catch(() => {
+      if (seq !== priceSeq) return;
+      $q.notify({
+        color: "negative",
+        message: "Failed to load price list",
+        icon: "report_problem",
+      });
+    })
     .finally(() => {
+      if (seq !== priceSeq) return;
       loading.value = false;
     });
 };
@@ -314,11 +335,13 @@ const onClickSetting = (datas = null) => {
       initialFields: [
         {
           name: "branch",
-          label: "Branch",
+          label: "Branch (locked to the top navbar selection)",
           type: "select",
           default: datas?.branch || "",
           options: options,
-          rules: [(val) => !!val || "Field is required"],
+          // Locked: the global margin is per branch and the branch context of
+          // this menu follows the navbar, so it must not be editable here.
+          disable: true,
         },
         {
           name: "margin",
@@ -351,27 +374,39 @@ const onClickSetting = (datas = null) => {
   // Implementation depends on your routing setup
 };
 
-const fetchBranches = async () => {
+// Branch in use is decided by the navbar (frame.blade.php -> active-branch/set,
+// persisted in the session as `active_branch` and applied by the SetActiveBranch
+// middleware). Read that one source so this menu can never disagree with the
+// header, then load the data for it once.
+const fetchActiveBranch = async () => {
   loading.value = true;
   try {
-    const response = await api_web.post("/branch/showData");
+    const response = await api_web.get("/active-branch/options");
 
-    console.log(response.data.data);
+    const current = response.data?.current ? String(response.data.current) : "";
 
-    if (response.data.data) {
-      branchOptions.value = response.data.data;
-    } else {
-      throw new Error("No data received from server");
+    if (!current) {
+      throw new Error("No active branch");
     }
+
+    branchOptions.value = (response.data?.data || []).map((row) => ({
+      BRANCH: String(row.MBRANCH_CD),
+      MBRANCH_NM: row.MBRANCH_NM || String(row.MBRANCH_CD),
+    }));
+
+    selectedBranch.value = current;
+    getGencodeData(current);
   } catch (error) {
     $q.notify({
       color: "negative",
-      message: "Failed to load branches",
+      message: "Failed to load the active branch",
       icon: "report_problem",
     });
-  } finally {
     loading.value = false;
   }
+  // No `loading = false` on the success path: getGencodeData() above has just
+  // started /price/search (~50 s) and owns the spinner. Clearing it here would
+  // reintroduce the race this menu was fixed for.
 };
 
 const onClickSave = async (listData) => {
@@ -414,6 +449,7 @@ const onClickSave = async (listData) => {
 };
 
 const getGlobalMargin = async (branch) => {
+  const seq = ++marginSeq;
   try {
     const response = await api_web.post(`/gencode/getGencodeList/${branch}`, {
       code: "PRICE_SET_GLOBAL",
@@ -424,23 +460,23 @@ const getGlobalMargin = async (branch) => {
           ?.split("=")[1] || "",
     });
 
-    if (response.data.data) {
-      console.log("Gencode Data:", response.data.data);
+    if (seq !== marginSeq) return;
 
+    if (response.data.data) {
       globalSettings.value = response.data.data ?? [];
-      // Process the gencode data
     } else {
       throw new Error("No data received from server");
     }
   } catch (error) {
+    if (seq !== marginSeq) return;
     $q.notify({
       color: "negative",
       message: "Failed to load gencode data",
       icon: "report_problem",
     });
-  } finally {
-    loading.value = false;
   }
+  // Deliberately no `loading = false` here: this call is fast (~30 ms) and the
+  // spinner belongs to the /price/search fetch that getGencodeData() starts.
 };
 
 const onClickManageType = () => {
@@ -496,8 +532,10 @@ const deletePrice = async (row) => {
       icon: "report_problem",
     });
   } finally {
+    // Reload the list; that call owns `loading` and clears it when the new
+    // /price/search response lands. Clearing the flag here would remove the
+    // spinner in the same tick the fetch starts.
     getPriceList();
-    loading.value = false;
   }
 };
 

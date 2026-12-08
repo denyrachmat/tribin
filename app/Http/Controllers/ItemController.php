@@ -24,7 +24,12 @@ class ItemController extends Controller
 
     public function __construct()
     {
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID'] ?? '');
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     public function index()
@@ -68,8 +73,9 @@ class ItemController extends Controller
 
     public function importFromAnotherCompany(Request $request)
     {
+        $from = \App\Support\CompanyConnection::conn($request->fromConnection, $this->dedicatedConnection);
         $currentDBName = DB::connection($this->dedicatedConnection)->getDatabaseName();
-        $RS = DB::connection($request->fromConnection)->table('M_ITM AS A')
+        $RS = DB::connection($from)->table('M_ITM AS A')
             ->select('A.*')
             ->leftJoin($currentDBName . '.M_ITM AS B', 'A.MITM_ITMCD', '=', 'B.MITM_ITMCD')
             ->where('A.MITM_BRANCH', Auth::user()->branch)
@@ -228,6 +234,7 @@ class ItemController extends Controller
 
     function searchAPIStockAndPriceOnly(Request $request)
     {
+        $currentDBName = DB::connection()->getDatabaseName();
         $columnMap = [
             DB::raw('MITM_ITMCD AS MITM_ITMNM'),
             DB::raw('MITM_ITMNM AS MITM_ITMNMREAL'),
@@ -245,7 +252,7 @@ class ItemController extends Controller
                 FROM C_ITRN
                 GROUP BY CITRN_ITMCD, CITRN_PRCPER
             ) AS C_ITRN_SUM'), 'MITM_ITMCD', 'C_ITRN_SUM.CITRN_ITMCD')
-            ->leftjoin(DB::raw('jatpower_tribin.M_ITMSPRICE'), function ($j) {
+            ->leftjoin(DB::raw("`{$currentDBName}`.M_ITMSPRICE"), function ($j) {
                 $j->on('MITMSPRC_ITMCD', 'MITM_ITMCD')
                     ->on('MITMSPRC_BRANCH', DB::raw("'" . Auth::user()->branch . "'"))
                     ->on('MITMSPRC_CG', DB::raw("'" . $this->dedicatedConnection . "'"))
@@ -314,8 +321,10 @@ class ItemController extends Controller
                 DB::raw("'tester2' AS STOCK_test"),
             ];
         }
+
+        $columnsWithTrash = array_merge($columnMap, ['deleted_at']);
         $RSHead = M_ITM::on($this->dedicatedConnection)
-            ->select($columnMap)
+            ->select($columnsWithTrash)
             ->where('MITM_BRANCH', Auth::user()->branch)
             // ->join('C_ITRN', 'MITM_ITMNM', '=', 'CITRN_ITMCD')
             ->groupBy(
@@ -329,6 +338,13 @@ class ItemController extends Controller
                 'MITM_BRAND'
             );
 
+        // Default (neither flag) keeps trashed rows hidden for every existing
+        // caller of this endpoint.
+        if ($request->has('onlyTrashed') && $request->onlyTrashed) {
+            $RSHead->onlyTrashed();
+        } elseif ($request->has('withTrashed') && $request->withTrashed) {
+            $RSHead->withTrashed();
+        }
         // if ($request->has('isForServ') && $request->isForServ == 1) {
         //     $RSHead->where('MITM_ITMTYPE', 3);
         // }
@@ -505,32 +521,93 @@ class ItemController extends Controller
     function bulkDelete(Request $request)
     {
         $responses = [];
+        $failed = [];
         foreach ($request->ids as $id) {
-            $responses[] = $this->deleteItem($id, $request->forceDelete ?? false);
+            $res = $this->deleteItem($id, $request->forceDelete ?? false);
+            if ($res instanceof \Illuminate\Http\JsonResponse) {
+                // deleteItem answers 406 with the app-wide [[msg]] shape.
+                $body = $res->getData(true);
+                $failed[] = ['code' => $id, 'msg' => is_array($body) ? ($body[0][0] ?? 'Cannot delete this item') : (string) $body];
+            }
+            $responses[] = $res;
         }
 
-        $listNotDeleted = array_filter($responses, function ($res) {
-            return $res['msg'] === 'Item Deleted !!';
-        });
-        $allDeleted = count($listNotDeleted) === count($request->ids);
+        $allDeleted = count($failed) === 0;
 
         return [
             'status' => $allDeleted,
+            'deleted' => count($request->ids) - count($failed),
+            'failed' => $failed,
             'data' => $responses,
             'msg' => $allDeleted ? 'All items deleted' : 'Some items could not be deleted',
+        ];
+    }
+
+    /**
+     * Restore soft-deleted item master rows. POST item/restoreItem with either
+     * {id: CODE} or {ids: [CODE, ...]}.
+     */
+    function restoreItem(Request $request)
+    {
+        $ids = array_values(array_filter((array) ($request->ids ?: [$request->id])));
+        if (empty($ids)) {
+            return response()->json(['msg' => 'No item code supplied', 'restored' => 0], 422);
+        }
+
+        $restored = [];
+        $failed = [];
+        $conn = M_ITM::on($this->dedicatedConnection);
+        foreach ($ids as $id) {
+            $count = $conn->withTrashed()
+                ->where('MITM_ITMCD', $id)
+                ->onlyTrashed()
+                ->restore();
+            if ($count > 0) {
+                $restored[] = $id;
+            } else {
+                $failed[] = ['code' => $id, 'msg' => "Item $id is not deleted, nothing to restore"];
+            }
+        }
+
+        if (empty($restored)) {
+            return response()->json([
+                'msg' => $failed[0]['msg'],
+                'restored' => 0,
+                'failed' => $failed,
+            ], 404);
+        }
+
+        return [
+            'msg' => count($restored) . ' item(s) restored',
+            'restored' => count($restored),
+            'codes' => $restored,
+            'failed' => $failed,
         ];
     }
 
     function deleteItem($id, $force = false)
     {
         if (!$force) {
-            $stockExists = DB::connection($this->dedicatedConnection)
-                ->table('C_ITRN')
+            $conn = DB::connection($this->dedicatedConnection);
+            // Live ledger only: a fully reversed document soft-deletes its C_ITRN
+            // rows without zeroing the sum, which used to block deletion forever.
+            $stockExists = $conn->table('C_ITRN')
                 ->where('CITRN_ITMCD', $id)
+                ->whereNull('deleted_at')
                 ->sum('CITRN_ITMQT');
 
             if ($stockExists != 0) {
-                return ['msg' => 'Cannot delete item with existing stock transactions', 'status' => 406];
+                $uom = M_ITM::on($this->dedicatedConnection)
+                    ->where('MITM_ITMCD', $id)
+                    ->value('MITM_STKUOM');
+
+                // Same body shape as every other 406 in this app: an array of
+                // arrays. Both axios interceptors walk Object.values(...).map(v
+                // => v.map(...)), so an object here throws and the operator
+                // never sees the message at all.
+                return response()->json([[
+                    "Item $id masih punya stok " . (0 + $stockExists) . ' ' . ($uom ?: 'unit') . ', tidak bisa dihapus',
+                ]], 406);
             }
         }
 

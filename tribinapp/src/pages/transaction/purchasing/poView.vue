@@ -27,6 +27,7 @@
               emit-value
               dense
               map-options
+              @update:model-value="dataPO()"
             />
             <q-input
               borderless
@@ -34,7 +35,7 @@
               v-model="filter"
               placeholder="Search"
               outlined
-              @update:model-value="dataPo()"
+              @update:model-value="dataPO()"
               debounce="1000"
             >
               <template v-slot:append>

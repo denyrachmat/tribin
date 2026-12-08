@@ -126,7 +126,13 @@ trait SalesReportFilterTraits
             return '';
         }
 
-        if ($user->canAccessBranch($requested)) {
+        // A code that is not registered in M_BRANCH is not a branch: treat it like
+        // a branch the user may not open (fall back + warn) instead of rendering an
+        // empty report under a label that names nothing. An unreadable map must not
+        // reject every branch, so the check is skipped when M_BRANCH yields nothing.
+        $known = $this->salesReportBranchNames();
+
+        if ($user->canAccessBranch($requested) && ($known === [] || isset($known[$requested]))) {
             return $requested;
         }
 
@@ -191,10 +197,15 @@ trait SalesReportFilterTraits
     /**
      * Whether the given view actually exposes TSLO_BRANCH.
      *
-     * Not every _TMP view has a branch column: the service company group is built
-     * from a UNION that includes POS legs, and those tables carry no branch at all,
-     * so its _TMP exists (for other fixes) but cannot be filtered by branch. Ask the
-     * view rather than assuming that "is _TMP" implies "is branch-capable".
+     * All four company groups expose TSLO_BRANCH in V_SALES_REPORT_TMP, service
+     * included. Its POS leg has no stored branch (T_POS carries no branch column
+     * at all), so the view derives it at query time from the creating user's
+     * users.branch, via LEFT JOIN users u ON tp.created_by = u.nick_name.
+     * Caveats of that derivation: it reflects the CURRENT user record, not the
+     * branch at sale time; a renamed/deleted nick_name yields NULL and a branch
+     * filter silently drops the row; nick_name is not unique (MKT_JATPT exists
+     * twice in the central users table). Ask the view rather than assuming that
+     * "is _TMP" implies "is branch-capable".
      */
     protected function salesReportViewHasBranchColumn(string $view): bool
     {
@@ -258,6 +269,226 @@ trait SalesReportFilterTraits
     {
         return DB::connection($this->dedicatedConnection)
             ->table('information_schema.VIEWS');
+    }
+
+    /**
+     * Procedure carrying the date predicate BELOW the view's GROUP BY.
+     *
+     * The report's view materialises before an outer `whereBetween` applies (a
+     * grouped view is not mergeable), which is the report's dominant cost.
+     * Measured on PROD (MySQL 5.7.43, one-month window, rows byte-identical):
+     * retail 22.1s -> 1.7s, jatpt 14.6s -> 0.8s, jatcv 6.2s -> 0.4s.
+     */
+    protected string $salesReportPushdownProc = 'P_SALES_REPORT_TMP_PUSHDOWN';
+
+    /** Whether that procedure exists on the active company database. */
+    protected function salesReportPushdownAvailable(): bool
+    {
+        try {
+            return DB::connection($this->dedicatedConnection)
+                ->table('information_schema.ROUTINES')
+                ->where('ROUTINE_SCHEMA', $this->salesReportSchema())
+                ->where('ROUTINE_NAME', $this->salesReportPushdownProc)
+                ->where('ROUTINE_TYPE', 'PROCEDURE')
+                ->exists();
+        } catch (\Throwable $e) {
+            Log::warning('sales-report: routine lookup failed, using the view', [
+                'connection' => $this->dedicatedConnection,
+                'error' => $e->getMessage(),
+            ]);
+
+            return false;
+        }
+    }
+
+    /**
+     * The report's rows for one window, in render order.
+     *
+     * Uses the pushdown procedure where the company database has one and the old
+     * view query everywhere else, so a database without the procedure behaves
+     * exactly as before.
+     *
+     * The category / role / branch filters cannot be delegated to the procedure (a
+     * CALL has no outer WHERE) and the ordering cannot be done by strcmp (the view
+     * orders under utf8mb4_unicode_ci, which is case-insensitive), so they run
+     * here, over $project(), for BOTH paths in one place — the two paths cannot
+     * drift into different row shapes. Each filter tests a GROUP BY grain column,
+     * so post-group filtering drops whole rows only, never splits a group; that is
+     * the same parity argument that justifies the pushdown itself.
+     *
+     * @param  array  $selectColumns  the controller's own column list; a
+     *                   DB::raw("COALESCE(...) as ALIAS") entry is honoured by
+     *                   coalescing null to its default in $project().
+     * @return array<int,array>  rows in buffer/render order
+     */
+    protected function salesReportRowsForWindow(
+        string $view,
+        array $selectColumns,
+        string $from,
+        string $to,
+        array $listCat,
+        array $activeRole,
+        bool $branchFilterApplied,
+        string $branch,
+        int $maxRows
+    ): array {
+        $roleScoped = ! in_array(
+            $activeRole['code'] ?? '',
+            ['root', 'accounting', 'director', 'manager', 'general_manager'],
+            true
+        );
+        $nick = $roleScoped ? (string) (Auth::user()->nick_name ?? '') : '';
+
+        $rows = null;
+
+        // The pushdown procedure does not return TSLO_BRANCH (verified: its column
+        // list carries SLODET_DATE, TSLODETA_ITMQT, created_by, totalTax but no
+        // branch), so the branch predicate in the filter pass below would drop every
+        // row and the report would come back EMPTY. Branch filtering therefore has to
+        // read the view, which carries the column. Slower, but a filtered report that
+        // is empty is worse than a slow one that is right.
+        if (! $branchFilterApplied && $this->salesReportPushdownAvailable()) {
+            try {
+                $rows = DB::connection($this->dedicatedConnection)->select(
+                    'CALL `' . $this->salesReportSchema() . '`.`' . $this->salesReportPushdownProc . '`(?, ?)',
+                    [$from, $to]
+                );
+            } catch (\Throwable $e) {
+                // Never take the report down for an optimisation: fall back.
+                Log::warning('sales-report: pushdown call failed, using the view path', [
+                    'connection' => $this->dedicatedConnection,
+                    'error' => $e->getMessage(),
+                ]);
+                $rows = null;
+            }
+        }
+
+        if ($rows === null) {
+            $rows = [];
+            // Deliberately NOT ->select($selectColumns): the filter pass below reads
+            // created_by / TSLO_BRANCH / raw MITM_ITMCAT, which that projection
+            // drops. The projection is applied after filtering instead, so both
+            // fetch paths emit identical rows. The SQL filters stay too, so this
+            // path keeps exactly the semantics it had before this method existed.
+            $q = $this->salesReportRowsQuery($view, $listCat, $activeRole, $branchFilterApplied, $branch)
+                ->whereBetween('SLODET_DATE', [$from, $to])
+                ->orderBy('MITM_ITMCAT')
+                ->orderBy('MUSAGE_ALIAS');
+
+            foreach ($q->cursor() as $rowObj) {
+                $rows[] = (array) $rowObj;
+            }
+        }
+
+        $out = [];
+        foreach ($rows as $rowObj) {
+            $raw = (array) $rowObj;
+
+            // Filter on the RAW row: the role filter needs created_by, and the view
+            // path's own $selectColumns does not carry it. (Filtering after the
+            // GROUP BY is safe for the same reason the pushdown is: every predicate
+            // here tests a grouping column, so it drops whole rows only.)
+            //
+            // The SQL filters compare under utf8mb4_unicode_ci (case- and
+            // accent-insensitive); strcasecmp is the faithful PHP equivalent, === is
+            // not. The view path already applied these in SQL; re-applying them
+            // there is idempotent, and the procedure path needs them.
+            if (! empty($listCat)) {
+                $hit = false;
+                foreach ($listCat as $cat) {
+                    if (0 === strcasecmp((string) ($raw['MITM_ITMCAT'] ?? '-'), (string) $cat)) {
+                        $hit = true;
+                        break;
+                    }
+                }
+                if (! $hit) {
+                    continue;
+                }
+            }
+            if ($roleScoped && 0 !== strcasecmp((string) ($raw['created_by'] ?? ''), $nick)) {
+                continue;
+            }
+            if ($branchFilterApplied && 0 !== strcasecmp((string) ($raw['TSLO_BRANCH'] ?? ''), $branch)) {
+                continue;
+            }
+
+            // Project AFTER filtering, so both paths emit exactly the requested
+            // columns in the same shape (the view path has already applied its own
+            // COALESCE in SQL; re-applying it here is idempotent).
+            $out[] = $this->projectSalesReportRow($raw, $selectColumns);
+        }
+
+        // Both paths must hand the renderer the same row order. The procedure's CALL
+        // carries no ORDER BY of its own (the deployed procedures return scan order),
+        // and the view path's SQL order only covers (cat, usage) under
+        // utf8mb4_unicode_ci. Sorting here is the one place that holds for both.
+        // Rows a tie leaves in unspecified order get a total order from their own
+        // content, so the same window renders the same PDF twice.
+        usort($out, function (array $a, array $b): int {
+            foreach (['MITM_ITMCAT', 'MUSAGE_ALIAS'] as $col) {
+                $x = strtolower((string) ($a[$col] ?? ''));
+                $y = strtolower((string) ($b[$col] ?? ''));
+                if ($c = strcmp($x, $y)) {
+                    return $c;
+                }
+            }
+
+            return strcmp(
+                json_encode($a, JSON_UNESCAPED_UNICODE),
+                json_encode($b, JSON_UNESCAPED_UNICODE)
+            );
+        });
+
+        // Truncate AFTER ordering: cutting the first $maxRows of an unordered buffer
+        // would pick a different subset per fetch path.
+        return $maxRows > 0 ? array_slice($out, 0, $maxRows) : $out;
+    }
+
+    /**
+     * Whether the buffered rows can prove a branch at all.
+     *
+     * The grouping decision is taken from the VIEW's schema, but the rows can come
+     * from P_SALES_REPORT_TMP_PUSHDOWN, whose column list on production carries no
+     * TSLO_BRANCH. Grouping such rows per branch buckets all of them under '' and
+     * prints them under a "Tanpa Cabang" label. Only the view path (and a procedure
+     * that does select the column) can supply a branch, so ask the rows themselves
+     * rather than the schema.
+     */
+    protected function salesReportRowsCarryBranch(array $buffer): bool
+    {
+        foreach ($buffer as $row) {
+            if (trim((string) ($row['TSLO_BRANCH'] ?? '')) !== '') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Shape one raw view/procedure row into exactly what the controller's
+     * $selectColumns asks for, so both fetch paths yield identical rows.
+     *
+     * A raw("COALESCE(X, 'y') as ALIAS") entry maps X with nulls replaced by 'y'
+     * (the coalesce default is parsed from the raw itself — one place, no drift);
+     * a plain name is copied as-is; anything not selected is dropped.
+     */
+    protected function projectSalesReportRow(array $row, array $selectColumns): array
+    {
+        $out = [];
+        foreach ($selectColumns as $col) {
+            if ($col instanceof \Illuminate\Contracts\Database\Query\Expression) {
+                $expr = (string) $col->getValue(new \Illuminate\Database\Query\Grammars\Grammar);
+                if (preg_match("/COALESCE\(\s*(\w+)\s*,\s*'([^']*)'\)\s+as\s+(\w+)/i", $expr, $m)) {
+                    $val = $row[$m[1]] ?? null;
+                    $out[$m[3]] = $val === null || $val === '' ? $m[2] : $val;
+                }
+                continue;
+            }
+            $out[$col] = $row[$col] ?? null;
+        }
+
+        return $out;
     }
 
     /**

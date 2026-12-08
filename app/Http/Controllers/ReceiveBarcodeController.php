@@ -26,7 +26,12 @@ class ReceiveBarcodeController extends Controller
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     /**
@@ -96,31 +101,69 @@ class ReceiveBarcodeController extends Controller
 
     function searchApi(Request $request)
     {
-        $perPage = (int) ($request->perPage ?? 20);
-        $page = (int) ($request->page ?? 1);
+        // Both are request-controlled. An unclamped perPage (0, -5) makes
+        // paginate() emit invalid LIMIT/OFFSET SQL, and an unbounded one lets a
+        // caller pull the whole table.
+        // Ceiling 100, not 500: measured on connect_jos_service (6549 barcode
+        // rows, staging MariaDB) perPage 20 = 124 ms, 100 = 451 ms, 200 = 915 ms,
+        // 500 clamped = 919 ms - every row runs two correlated subqueries
+        // (ledgerItem, MITM_ITMNM), so cost is linear in the page size. The SPA
+        // sends no perPage at all and paginates 20 rows client-side, so 100 is
+        // already past any real caller's need.
+        $perPage = max(1, min(100, (int) ($request->perPage ?? 20)));
+        $page = max(1, (int) ($request->page ?? 1));
+
+        // Item + doc for a barcode come from the receive line it points at, but
+        // barcodes created directly (saveDirectBarcode) and those mirrored by a
+        // cross-CG transfer carry no TRCVBC_DETID, so an INNER join used to hide
+        // them from this screen entirely. item_code therefore lives on
+        // T_RCV_DETAIL (there is no such column on T_RCV_BC_DETAIL), and for
+        // those rows we fall back to the ledger line carrying the barcode.
+        $ledgerItem = "(SELECT CITRN_ITMCD FROM C_ITRN WHERE id_reff = T_RCV_BC_DETAIL.TRCVBC_BCCD ORDER BY id DESC LIMIT 1)";
+        $itemExpr = "COALESCE(T_RCV_DETAIL.item_code, {$ledgerItem})";
 
         $RS = T_RCV_BC_DETAIL::on($this->dedicatedConnection)
             ->select(
                 'TRCVBC_BCCD',
-                'TRCV_RCVCD',
+                DB::raw('COALESCE(TRCV_RCVCD, TRCVBC_DOCNO) AS TRCV_RCVCD'),
                 'TRCVBC_DOCNO',
                 'TRCVBC_BCQT',
                 'MSUP_SUPNM',
-                'item_code',
-                'MITM_ITMNM',
+                DB::raw("{$itemExpr} AS item_code"),
+                DB::raw("(SELECT MITM_ITMNM FROM M_ITM WHERE MITM_ITMCD = {$itemExpr} LIMIT 1) AS MITM_ITMNM"),
                 DB::raw("COALESCE((
                     SELECT SUM(CITRN_ITMQT)
                     FROM C_ITRN WHERE id_reff = TRCVBC_BCCD
                     AND CITRN_LOCCD = 'WH1'
                 ), 0) AS STOCK_QTY")
             )
-            ->join('T_RCV_DETAIL', 'TRCVBC_DETID', 'T_RCV_DETAIL.id')
-            ->join('T_RCV_HEAD', 'T_RCV_HEAD.id', 'T_RCV_DETAIL.id_header')
-            ->join(DB::raw("(SELECT * FROM M_ITM) itm"), 'MITM_ITMCD', 'item_code')
+            ->leftJoin('T_RCV_DETAIL', 'TRCVBC_DETID', 'T_RCV_DETAIL.id')
+            ->leftJoin('T_RCV_HEAD', 'T_RCV_HEAD.id', 'T_RCV_DETAIL.id_header')
             ->leftjoin('M_SUP', 'MSUP_SUPCD', 'TRCV_SUPCD');
 
+        // Search Columns lets the user pick item_code / MITM_ITMNM, which are
+        // computed here and therefore not addressable in WHERE by name. Map the
+        // accepted column names explicitly instead of injecting the raw request
+        // value into the query.
         if (!empty($request->searchBy) && !empty($request->searchValue)) {
-            $RS->where($request->searchBy, 'like', "%".$request->searchValue."%");
+            $docExpr = 'COALESCE(TRCV_RCVCD, TRCVBC_DOCNO)';
+            $searchable = [
+                'TRCVBC_BCCD'   => 'T_RCV_BC_DETAIL.TRCVBC_BCCD',
+                // Direct barcodes carry their document number in TRCVBC_DOCNO
+                // (TRCV_RCVCD is NULL for them), so search the same expression
+                // the list displays or the filter silently returns nothing.
+                'TRCV_RCVCD'    => $docExpr,
+                'MSUP_SUPNM'    => 'M_SUP.MSUP_SUPNM',
+                'item_code'     => $itemExpr,
+                'MITM_ITMNM'    => "(SELECT MITM_ITMNM FROM M_ITM WHERE MITM_ITMCD = {$itemExpr} LIMIT 1)",
+                // Qty is in the UI's Search Columns dropdown too; without this
+                // entry picking it filtered nothing and looked like a no-op.
+                'TRCVBC_BCQT'   => 'T_RCV_BC_DETAIL.TRCVBC_BCQT',
+            ];
+
+            if (isset($searchable[$request->searchBy])) {
+                $RS->whereRaw($searchable[$request->searchBy]." like ?", ["%".$request->searchValue."%"]);
+            }
         }
 
         $paginated = $RS->orderBy('T_RCV_BC_DETAIL.created_at', 'desc')

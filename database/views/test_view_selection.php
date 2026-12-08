@@ -128,7 +128,7 @@ foreach ($cases as $connection => [$schema, $_]) {
     $check("$connection: absent view reports absent", $probe->exists('V_SALES_REPORT_DOES_NOT_EXIST'), false);
 }
 
-echo "\n=== service has no branch column: resolution must still be sane ===\n";
+echo "\n=== service uses _TMP for the money fix (branch column present too) ===\n";
 $probe = new ViewSelectionProbe('connect_jos_service');
 $check('service _TMP exists (money fix lives there)', $probe->exists('V_SALES_REPORT_TMP'), true);
 

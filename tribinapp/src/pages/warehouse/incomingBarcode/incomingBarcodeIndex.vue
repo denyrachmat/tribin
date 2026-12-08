@@ -107,9 +107,10 @@
 import { onMounted, ref } from "vue";
 import { api, api_web } from "boot/axios";
 import { useQuasar } from "quasar";
-import qz from "qz-tray";
+import { printLabel, RAW_QUEUE } from "boot/qz";
 
 import barcodeCreate from "./barcodeCreate.vue";
+import sourcePoolPicker from "./sourcePoolPicker.vue";
 
 const $q = useQuasar();
 
@@ -185,7 +186,6 @@ const getIncomingData = async () => {
 };
 
 const onPrint = (datanya) => {
-  console.log(datanya);
   $q.dialog({
     title: "Confirmation",
     message: `Are you sure want to print this barcode ? Input copy print you wanted.`,
@@ -195,227 +195,56 @@ const onPrint = (datanya) => {
       model: 1,
       type: "number", // optional
     },
-  }).onOk(async (datas) => {
-    if (qz.websocket.isActive()) {
-      qz.websocket.disconnect();
-    } else {
-      console.log("WebSocket connection is not active.");
+  }).onOk(async (copies) => {
+    try {
+      await printLabels(datanya, copies);
+    } catch (e) {
+      notifyPrintError(e);
     }
-
-    qz.websocket.connect().then(async function () {
-      return qz.printers.find().then((dataPrinter) => {
-        console.log(dataPrinter);
-        let listPrinter = [];
-        for (let index = 0; index < dataPrinter.length; index++) {
-          listPrinter.push({
-            label: dataPrinter[index],
-            value: dataPrinter[index],
-          });
-        }
-
-        const getSavedPrinter = localStorage.getItem("printerLabel");
-
-        if (getSavedPrinter) {
-          printLabel(getSavedPrinter, datanya, datas);
-        } else {
-          $q.dialog({
-            title: "Options",
-            message: "Choose printer Label:",
-            options: {
-              type: "radio",
-              model: "",
-              // inline: true
-              items: listPrinter,
-            },
-            cancel: true,
-            persistent: true,
-          }).onOk((datas, data) => {
-            $q.dialog({
-              title: "Confirmation",
-              message:
-                "Do you want save this printer ? next time printing will using this printer, won't be notified again.",
-              cancel: true,
-            })
-              .onOk(() => {
-                localStorage.setItem("printerLabel", datas, datanya);
-              })
-              .onDismiss(() => {
-                printLabel(datas, datanya, datas);
-              });
-          });
-        }
-      });
-    });
   });
 };
 
-const printBarcode = () => {
-  // Configure QZ Tray
-  qz.init({
-    logger: console,
-  });
-
-  // Define barcode data
-  const barcodeData = {
-    type: "EAN13", // Change barcode type as needed (e.g., 'CODE128', 'QR_CODE')
-    value: "1234567890123", // Replace with your actual barcode value
-  };
-
-  // Define label dimensions
-  const labelHeight = 20; // mm
-  const labelWidth = 40; // mm
-  const gapWidth = 2; // mm (adjust as needed)
-
-  // Calculate label dimensions in dots
-  const dotsPerMm = 8; // Assuming 8 dots per millimeter
-  const labelHeightDots = labelHeight * dotsPerMm;
-  const labelWidthDots = labelWidth * dotsPerMm;
-  const gapWidthDots = gapWidth * dotsPerMm;
-
-  // ESC/POS commands for label printing
-  const config = {
-    data: [
-      // Initialize printer
-      { type: "raw", data: "\x1B\x40" }, // Initialize
-
-      // Set print direction
-      { type: "raw", data: "\x1B\x7B\x01" }, // Select left margin
-
-      // Set absolute print position
-      { type: "raw", data: "\x1B\x44\x00" }, // Set horizontal position to 0
-
-      // Set barcode height
-      { type: "raw", data: "\x1D\x68" + String.fromCharCode(labelHeightDots) }, // Set barcode height in dots
-
-      // Print barcode
-      { type: "raw", data: String.fromCharCode(barcodeData) },
-
-      // Print label separator (optional)
-      { type: "raw", data: "\x1B\x4A" + String.fromCharCode(gapWidthDots) }, // Set horizontal tab for gap
-
-      // Cut label
-      { type: "raw", data: "\x1D\x56\x41" }, // Full cut
-    ],
-  };
-
-  // Print the label
-  qz.print(config).catch((err) => {
-    console.error("Error printing label:", err);
+const notifyPrintError = (e) => {
+  $q.notify({
+    type: "negative",
+    message: `Print gagal: ${e?.message || e}`,
+    timeout: 8000,
   });
 };
 
-const printLabel = async (data, listData, countLabel = 1) => {
-  console.log(listData);
-  return qz.printers.find(data).then(async (printer) => {
-    let config = qz.configs.create(printer);
+// One label per barcode code, `copies` times each; the QZ session stays open.
+// The item name comes from the row's own MITM_ITMNM column, never a substitute.
+const printLabels = async (listData, copies = 1) => {
+  const rows = (listData || []).filter((val) => val && val.TRCVBC_BCCD);
 
-    let zpl = [];
-    listData.map((valHeader) => {
-      if (valHeader) {
-        localStorage.setItem("printerLabel", data);
-        // const commands = [
-        //   "\x1B\x40", // Initialize the printer (ESC @)
-        //   "\x1D\x54\x05",
-        //   `${valHeader.TRCVBC_BCCD}\n`, // Text to print
-        //   "\x1B\x61\x01", // Left align text (ESC a 0)
-        //   "---------------------\n",
-        //   "\x1D\x68\x32", // Command to print Code 128 barcode (GS k 73)
-        //   "\x0A", // Barcode height (in dots)
-        //   valHeader.TRCVBC_BCCD, // The barcode data (e.g., "1234567890")
-        //   "\x1B\x64\x05",
-        //   // '\x1D\x56\x00',    // Cut the paper (GS V 0)
-        // ];
-        const barcodeData = valHeader.TRCVBC_BCCD;
-
-        const labelHeight = 20; // mm
-        const labelWidth = 40; // mm
-        const gapWidth = 2; // mm (adjust as needed)
-
-        // Calculate label dimensions in dots
-        const dotsPerMm = 8; // Assuming 8 dots per millimeter
-        const labelHeightDots = labelHeight * dotsPerMm;
-        const labelWidthDots = labelWidth * dotsPerMm;
-        const gapWidthDots = gapWidth * dotsPerMm;
-
-        // ESC/POS commands for label printing
-        // const commands = [
-        //   "\x1B\x40", // Initialize printer
-        //   '\x1B\x4A\x08', // Feed paper by 24 dots (3mm) to adjust for gap
-        //   "\x1D\x68\x50", // Set barcode height to 80 dots (10mm)
-        //   "\x1D\x77\x02", // Set barcode width to 2
-        //   '\x1D\x48\x02', // Set HRI position to below the barcode
-        //   "\x1D\x6B\x08", // Print Code128 barcode
-        //   valHeader.TRCVBC_BCCD, // Barcode data
-        //   "\x00", // Null terminator for barcode data
-        //   '\x1B\x4A\xC8', // Feed paper by 200 dots (25mm) to ensure one full label is fed
-        //   // '\x1B\x64\x03',
-        //   "\x1D\x56\x42\x00", // Cut paper
-        //   // "\x1D\x56\x41\x00",
-        // ];
-
-        // const commands = [
-        //   "\x1B\x40", // Initialize printer
-        //   "\x1B\x4A\x18", // Feed paper by 24 dots (3mm) to adjust for gap
-        //   "\x1B\x64\x02", // Feed paper by 2 lines to move barcode up
-        //   "\x1D\x68\x50", // Set barcode height to 80 dots (10mm)
-        //   "\x1D\x77\x02", // Set barcode width to 2
-        //   "\x1D\x48\x02", // Set HRI position to below the barcode
-        //   "\x1D\x6B\x08", // Print Code128 barcode
-        //   "1234567890", // Barcode data
-        //   "\x00", // Null terminator for barcode data
-        //   "\x1B\x64\x03", // Feed paper by 3 lines to ensure proper alignment
-        //   "\x1D\x56\x42\x00", // Cut paper
-        // ];
-
-        for (let index = 0; index < countLabel; index++) {
-          const commands = [
-            "\x1B\x40", // Initialize printer
-            "\x1D\x68\x20", // Set barcode height to 32 dots (4 mm)
-            "\x1D\x77\x02", // Set barcode width to medium
-            "\x1D\x48\x02", // Set text position to below the barcode
-            "\x1D\x6B\x08",
-            valHeader.TRCVBC_BCCD, // Print CODE39 barcode
-            "\x00",
-            // "\x1B\x4A\x20", // Feed 24 dots (3mm)
-            '\x1B\x4A\xB8', // Feed 184 dots (23mm = 20mm label + 3mm gap)
-            // "\x1B\x64\x02", // Cut paper (partial cut)
-          ];
-
-          // Convert commands to a single string
-          zpl.push(commands.join(""));
-        }
-        // for (let index = 0; index < commands.length; index++) {
-        //   const element = commands[index];
-        //   zpl.push(element);
-        // }
-      }
-    });
-
-    // console.log(zpl);
-
-    qz.print(config, zpl)
-      .then(function () {
-        $q.notify({
-          message: "Printed successfully !!",
-          color: "green",
-          timeout: 5000,
-          onDismiss: () => {},
-        });
-
-        qz.websocket.disconnect();
-      })
-      .catch((e) => {
-        console.log(e);
-      });
-  });
-};
-
-const stringToHex = (str) => {
-  let hex = "";
-  for (let i = 0; i < str.length; i++) {
-    hex += str.charCodeAt(i).toString(16).padStart(2, "0") + " ";
+  if (!rows.length) {
+    throw new Error("Tidak ada barcode untuk dicetak");
   }
-  return hex.trim();
+
+  const missing = rows.filter((val) => !String(val.MITM_ITMNM || "").trim());
+  if (missing.length) {
+    throw new Error(
+      `Nama item kosong untuk barcode ${missing
+        .map((val) => val.TRCVBC_BCCD)
+        .join(", ")}`
+    );
+  }
+
+  const count = Math.max(1, parseInt(copies, 10) || 1);
+
+  for (const val of rows) {
+    await printLabel({
+      payload: val.TRCVBC_BCCD,
+      itemName: val.MITM_ITMNM,
+      copies: count,
+    });
+  }
+
+  $q.notify({
+    message: `${rows.length * count} label terkirim ke ${RAW_QUEUE}`,
+    color: "green",
+    timeout: 5000,
+  });
 };
 
 const onDelete = (id) => {
@@ -433,14 +262,37 @@ const onDelete = (id) => {
   });
 };
 
-const onClickNew = (data = []) => {
+// The + button no longer opens a context-free create dialog. A barcode labels
+// stock that already exists, so the operator must first pick the source pool
+// the label belongs to. Order is enforced here: picker -> create.
+const onClickNew = () => {
+  $q.dialog({
+    component: sourcePoolPicker,
+  }).onOk((pool) => {
+    if (!pool) return;
+    openCreate(pool);
+  });
+};
+
+const openCreate = (pool) => {
   $q.dialog({
     component: barcodeCreate,
     componentProps: {
-      dataHeader: data,
+      source_docno: pool.source_docno,
+      source_form: pool.source_form,
+      item_code: pool.item_code,
+      item_name: pool.item_name,
+      location: pool.location,
+      max_qty: pool.available_qty,
     },
     // persistent: true,
-  }).onOk(async (val) => {
+  }).onOk(async (result) => {
+    if (result && result.stale) {
+      // Pool changed between picking and submitting. No reservation, no retry:
+      // the operator selects again from a freshly fetched pool list.
+      onClickNew();
+      return;
+    }
     getIncomingData();
   });
 };

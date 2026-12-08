@@ -151,9 +151,17 @@ function renderHtml(string $connection, string $month, ?string $branch, bool $vi
 
     $company = \App\Models\CompanyGroup::where('connection', $connection)->first();
 
+    // The blade renders $branchGroups (one entry per branch bucket); the flat
+    // $data/$meta shape it used before no longer exists, which is why this helper
+    // rendered no table at all.
     return view('pdf.salesReport', [
-        'data' => $hasil,
-        'meta' => $meta,
+        'branchGroups' => [[
+            'key' => '',
+            'label' => '',
+            'data' => $hasil,
+            'meta' => $meta,
+        ]],
+        'groupByBranch' => false,
         'dateRange' => [$from, $to],
         'periodLabel' => 'Periode uji',
         'branchLabel' => $branch ? "Cabang $branch" : 'Semua Cabang',
@@ -231,7 +239,9 @@ foreach ($cgFor as $connection => $branch) {
     // every header cell count must match the row width, per table (a table is
     // rendered per section: BARU and PERPANJANGAN)
     preg_match_all('/<table class="tg">(.*?)<\/table>/s', $html, $tgTables);
-    $expectedCols = $expectBranch ? 15 : 14;
+    // Blade's $COLS = 15 + ($showBranchColumn ? 1 : 0): the Disc column landed with
+    // the discount-scoping work, this assertion was never moved with it.
+    $expectedCols = $expectBranch ? 16 : 15;
     $headerCounts = [];
     foreach ($tgTables[1] as $t) {
         preg_match_all('/<th class="cell[^"]*">/', $t, $hh);
@@ -252,6 +262,129 @@ foreach (['connect_jos_jatpt' => '101', 'connect_jos_jatcv' => '101'] as $connec
     $b = renderReport($controller, $connection, ['mode' => 'month', 'month' => '2026-09', 'itmCat' => [], 'branch' => '999']);
     $check("$connection: branch=$branch and branch=999 both render", $a['ok'] && $b['ok'],
         "{$a['bytes']} / {$b['bytes']} bytes");
+}
+
+/** FlateDecode the PDF's content streams: enough to see the drawn text. */
+function pdfText(string $b64): string
+{
+    $pdf = base64_decode($b64, true);
+    if ($pdf === false) {
+        return '';
+    }
+    preg_match_all('/stream\r?\n(.*?)endstream/s', $pdf, $m);
+    $out = '';
+    foreach ($m[1] as $s) {
+        $d = @gzuncompress($s);
+        if ($d === false) { $d = @gzuncompress(substr($s, 0, -1)); }
+        $out .= $d === false ? $s : $d;
+    }
+
+    return $out;
+}
+
+/**
+ * Render through the real action, but with the branch column stripped from the
+ * buffered rows — exactly the row shape production's pushdown procedure returns
+ * (it selects no TSLO_BRANCH). Staging's procedure DOES return the column, so
+ * staging cannot otherwise reach the path that produced "Tanpa Cabang".
+ */
+function renderBranchless(string $connection, array $payload): array
+{
+    $_COOKIE['CGID'] = Crypt::encryptString($connection);
+
+    $controller = new class extends ReceiveOrderController
+    {
+        protected function salesReportRowsForWindow(
+            string $view, array $selectColumns, string $from, string $to,
+            array $listCat, array $activeRole, bool $branchFilterApplied,
+            string $branch, int $maxRows
+        ): array {
+            $rows = parent::salesReportRowsForWindow(
+                $view, $selectColumns, $from, $to, $listCat, $activeRole, $branchFilterApplied, $branch, $maxRows
+            );
+            foreach ($rows as &$r) {
+                unset($r['TSLO_BRANCH']);
+            }
+
+            return $rows;
+        }
+    };
+
+    $req = Request::create('/receive-order/marketingReport', 'POST', $payload);
+    $req->setUserResolver(fn () => Auth::user());
+
+    try {
+        return ['ok' => true, 'text' => pdfText($controller->marketingReport($req))];
+    } catch (\Throwable $e) {
+        return ['ok' => false, 'error' => get_class($e) . ': ' . $e->getMessage()];
+    }
+}
+
+echo "\n=== branchless fetch (production procedure shape): no \"Tanpa Cabang\" ===\n";
+// Production's P_SALES_REPORT_TMP_PUSHDOWN selects no TSLO_BRANCH, so every row
+// arrives without a branch while the view still reports one. Before the guard,
+// the grouping bucketed all rows under '' and the blade labelled that group
+// "Tanpa Cabang"; the Cabang column printed a blank cell per row.
+foreach (['connect_jos_jatpt', 'connect_jos_jatcv', 'connect_jos_retail', 'connect_jos_service'] as $connection) {
+    $bl = renderBranchless($connection, ['mode' => 'month', 'month' => '2026-09', 'itmCat' => []]);
+    if (! $bl['ok']) {
+        $check("$connection: branchless render succeeds", false, $bl['error']);
+
+        continue;
+    }
+    $check("$connection: branchless render succeeds", true, strlen($bl['text']) . ' pdf-text bytes');
+    $check("$connection: no \"Tanpa Cabang\" label", ! str_contains($bl['text'], 'Tanpa Cabang'),
+        str_contains($bl['text'], 'Tanpa Cabang') ? 'LABEL PRESENT' : 'absent');
+    $check("$connection: no \"Cabang: \" group header", ! preg_match('/Cabang: (?!Semua)/', $bl['text']),
+        'group header suppressed');
+}
+
+echo "\n=== single-branch filter still groups and labels its branch ===\n";
+foreach (['connect_jos_jatpt', 'connect_jos_jatcv', 'connect_jos_retail'] as $connection) {
+    $one = renderBranchless($connection, ['mode' => 'month', 'month' => '2026-09', 'itmCat' => [], 'branch' => '101']);
+    if (! $one['ok']) {
+        $check("$connection: branch=101 branchless render succeeds", false, $one['error']);
+
+        continue;
+    }
+    $check("$connection: branch=101 branchless render succeeds", true, strlen($one['text']) . ' pdf-text bytes');
+    $check("$connection: branch=101 has no \"Tanpa Cabang\"", ! str_contains($one['text'], 'Tanpa Cabang'), 'absent');
+    // the filter's own header still says which branch this is ("Cabang: Palembang \(101\)")
+    $check("$connection: branch=101 header still names branch 101", (bool) preg_match('/Cabang: [^\n]{0,40}101/', $one['text']),
+        preg_match('/Cabang: [^\n]{0,40}101/', $one['text'], $bm) ? trim($bm[0]) : 'header not found');
+}
+
+echo "\n=== row totals unchanged by the fix (label/grouping only) ===\n";
+// Same window, same fetch path, same md5: the guard must not drop, add or
+// reorder a single row. Fingerprints recorded before the change are below.
+$fp = [
+    'connect_jos_jatpt' => ['rows' => 114, 'md5' => 'add5cfd472e061e55afe992c5f25c746'],
+    'connect_jos_jatcv' => ['rows' => 71, 'md5' => '1a3ec5cca1e66d7a69a2ff5aab3ba534'],
+    'connect_jos_retail' => ['rows' => 178, 'md5' => 'ddede8da92cf4a90e41d1942515ca496'],
+    'connect_jos_service' => ['rows' => 152, 'md5' => '40f8243c3e653c6331ae78f112d5e294'],
+];
+$fpCols = [
+    DB::raw("COALESCE(MITM_ITMCAT, '-') as MITM_ITMCAT"), 'MUSAGE_ALIAS', 'TSLO_SLOCD',
+    'MITM_ITMCD', 'MITM_ITMNM', 'TDLVORDDETA_DLVCD', 'TQUO_PROJECT_LOCATION',
+    'CSPK_PIC_AS', 'CSPK_PIC_NAME', 'MCUS_CUSNM', 'TSLODETA_ITMQT', 'totalTax',
+    'name', 'TSLODETA_PERIOD_FR', 'TSLODETA_PERIOD_TO', 'TSLO_BRANCH',
+];
+foreach ($fp as $connection => $want) {
+    $_COOKIE['CGID'] = Crypt::encryptString($connection);
+    $p = new class extends ReceiveOrderController
+    {
+        public function rowsPublic(array $cols): array
+        {
+            return $this->salesReportRowsForWindow(
+                'V_SALES_REPORT_TMP', $cols, '2026-09-01 00:00:00', '2026-09-30 23:59:59',
+                [], ['code' => 'root'], false, '', 10000
+            );
+        }
+    };
+    $rows = $p->rowsPublic($fpCols);
+    $got = md5(json_encode($rows));
+    $check("$connection: row count == {$want['rows']}", count($rows) === $want['rows'], (string) count($rows));
+    $check("$connection: row md5 unchanged", $got === $want['md5'], $got);
 }
 
 printf("\n%s (%d failure%s)\n", $fail ? 'FAILURES' : 'ALL CHECKS PASSED', $fail, $fail === 1 ? '' : 's');

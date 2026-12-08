@@ -363,6 +363,12 @@
     @endif
 
     <script>
+        // Called by inventory/stock_adjustment.blade.php after a submit. The
+        // badge is refreshed (not recreated), see createLiItem's else branch.
+        function loadAdjPendingCount() {
+            showNotificationToApprove()
+        }
+
         function showNotificationToApprove() {
             $.ajax({
                 type: "GET",

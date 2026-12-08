@@ -17,7 +17,12 @@ class MeasurementController extends Controller
 
     public function __construct()
     {
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     public function index()
@@ -30,8 +35,9 @@ class MeasurementController extends Controller
 
     public function importFromAnotherCompany(Request $request)
     {
+        $from = \App\Support\CompanyConnection::conn($request->fromConnection, $this->dedicatedConnection);
         $currentDBName = DB::connection($this->dedicatedConnection)->getDatabaseName();
-        $RS = DB::connection($request->fromConnection)->table('M_UOM AS A')
+        $RS = DB::connection($from)->table('M_UOM AS A')
             ->select('A.*')
             ->leftJoin($currentDBName . '.M_UOM AS B', 'A.MUOM_UOMCD', '=', 'B.MUOM_UOMCD')
             ->where('A.MUOM_BRANCH',  Auth::user()->branch)

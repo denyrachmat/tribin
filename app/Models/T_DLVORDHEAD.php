@@ -60,8 +60,9 @@ class T_DLVORDHEAD extends Model
 
     public function payment()
     {
-        $branchPaymentAccount = (new BranchPaymentAccount())->setConnection(Crypt::decryptString($_COOKIE['CGID']));
-        $tDlvpaydeta = (new T_DLVPAYDETA())->setConnection(Crypt::decryptString($_COOKIE['CGID']));
+        $cgidConnection = \App\Support\CompanyConnection::resolve($_COOKIE['CGID'] ?? '');
+        $branchPaymentAccount = (new BranchPaymentAccount())->setConnection($cgidConnection);
+        $tDlvpaydeta = (new T_DLVPAYDETA())->setConnection($cgidConnection);
         // return $this->hasMany(T_DLVPAYDETA::class, 'TDLVPAYDETA_DLVCD', 'TDLVORD_DLVCD');
         return $this->hasManyThrough(
             $branchPaymentAccount,

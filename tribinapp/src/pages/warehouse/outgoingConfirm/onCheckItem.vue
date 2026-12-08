@@ -76,8 +76,13 @@
                   :loading="loading"
                   @update:model-value="(val) => onChooseItem(listItems.find(fin => fin.MITM_ITMCD == row.TDLVORDDETA_ITMCD_ACT), idx)"
                   :readonly="getNowCG === 'connect_jos_service'"
+                  :disable="!!row.LOCKED_ITMCD_ACT"
                 >
                 </q-select>
+                <div v-if="row.LOCKED_ITMCD_ACT" class="text-caption text-grey-7">
+                  <q-badge color="teal" class="q-mr-xs">auto</q-badge>
+                  Filled from the original delivery, locked.
+                </div>
               </div>
             </div>
           </template>
@@ -222,7 +227,19 @@ const getDetailData = async () => {
     .get(`delivery/getDetailUnconfirm/${btoa(props.idHead)}`)
     .then((response) => {
       loadingData.value = false;
-      rows.value = response.data;
+      rows.value = response.data.map((row) => {
+        if (row.DEFAULT_ITMCD_ACT) {
+          // t_2a1d7ec7 -- unambiguous parent code: pre-fill and lock so the user
+          // cannot bill a different unit. Locked rows skip the notFillItm guard
+          // by construction (they are already filled).
+          return {
+            ...row,
+            TDLVORDDETA_ITMCD_ACT: row.DEFAULT_ITMCD_ACT,
+            LOCKED_ITMCD_ACT: true,
+          };
+        }
+        return row;
+      });
     })
     .catch(() => {
       loadingData.value = false;

@@ -31,4 +31,17 @@ return [
         'region' => env('AWS_DEFAULT_REGION', 'us-east-1'),
     ],
 
+    /*
+    | ACC (accounting) interface. The key has NO default: if ACC_KEY is absent
+    | the value is null and callers fail closed instead of using a committed
+    | credential. Read at runtime via config('services.acc.*') only.
+    */
+    'acc' => [
+        'url' => env('ACC_URL'),
+        'key' => env('ACC_KEY'),
+        'enabled' => env('ACC_ENABLED', true),
+        'timeout' => env('ACC_TIMEOUT', 10),
+        'connect_timeout' => env('ACC_CONNECT_TIMEOUT', 3),
+    ],
+
 ];

@@ -162,6 +162,36 @@ class StockTakeApproveLockTest extends TestCase
             ->sum('CITRN_ITMQT'), 'Stock must move exactly once.');
     }
 
+    /**
+     * AC 1: the header read that gates posting must be a locking read taken
+     * inside an open transaction. A query listener records the transaction
+     * level at which the T_RCV_HEAD select for this docno ran, so dropping
+     * lockForUpdate() or moving the read outside DB::transaction() fails here.
+     */
+    public function test_header_is_locked_inside_the_transaction(): void
+    {
+        $this->seedBatch();
+        $this->actingAs($this->approver());
+
+        $level = null;
+        $sql = null;
+        DB::connection(self::CG)->listen(function ($q) use (&$level, &$sql) {
+            if ($level === null
+                && str_contains($q->sql, 'T_RCV_HEAD')
+                && in_array(self::DOC, $q->bindings, true)) {
+                $level = $q->connection->transactionLevel();
+                $sql = $q->sql;
+            }
+        });
+
+        [$ok, $msg] = (new InventoryController())->approveStockTake(self::DOC, self::CG, self::BRANCH);
+        $this->assertTrue($ok, 'Approve failed: ' . $msg);
+
+        $this->assertNotNull($sql, 'The header was never read for ' . self::DOC . '.');
+        $this->assertStringContainsStringIgnoringCase('for update', $sql, 'Header read is not a locking read: ' . $sql);
+        $this->assertGreaterThanOrEqual(1, $level, 'Header read outside the transaction (level ' . var_export($level, true) . ').');
+    }
+
     /** The lock is on the header row: a batch that is not PENDING must not be posted at all. */
     public function test_non_pending_batch_is_refused_without_posting(): void
     {

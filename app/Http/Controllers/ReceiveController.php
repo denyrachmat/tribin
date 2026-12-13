@@ -1242,7 +1242,11 @@ class ReceiveController extends Controller
                     'CITRN_BRANCH' => $row->CITRN_BRANCH,
                     'CITRN_LOCCD'  => $row->CITRN_LOCCD,
                     'CITRN_DOCNO'  => $row->CITRN_DOCNO,
-                    'CITRN_ISSUDT' => $row->CITRN_ISSUDT,
+                    // The labelled row is CREATED now, so it belongs to the
+                    // current ledger period - copying the source document date
+                    // buried it in that period's opening balance. Matches
+                    // LocationTraits::createStockRow().
+                    'CITRN_ISSUDT' => date('Y-m-d'),
                     'CITRN_FORM'   => 'BC-DIRECT',
                     'CITRN_ITMCD'  => $row->CITRN_ITMCD,
                     'CITRN_ITMQT'  => $takeC / 100,

@@ -94,7 +94,15 @@
                 </q-btn>
               </q-td>
               <q-td v-for="col in props.cols" :key="col.name" :props="props">
-                {{ col.value }}
+                <span
+                  :class="
+                    col.name === 'STOCK_QTY' && Number(props.row.STOCK_QTY ?? 0) <= 0
+                      ? 'text-red'
+                      : ''
+                  "
+                >
+                  {{ col.value }}
+                </span>
               </q-td>
             </q-tr>
           </template>
@@ -158,6 +166,14 @@ const cols = ref([
     sortable: true,
     align: "right",
     format: (val) => `${val.toLocaleString()}`,
+  },
+  {
+    name: "STOCK_QTY",
+    label: "Sisa Stok",
+    field: "STOCK_QTY",
+    sortable: true,
+    align: "right",
+    format: (val) => Number(val ?? 0).toLocaleString(),
   },
 ]);
 

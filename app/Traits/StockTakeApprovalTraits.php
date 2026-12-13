@@ -125,45 +125,52 @@ trait StockTakeApprovalTraits
 
         return [true, "Stock take {$docno} rejected - nothing was posted to stock."];
     }
-
     /**
      * Approve a batch: validate every non-zero row, then post the ADJ rows.
      * Idempotent - a batch that is already POSTED simply returns its state.
+     *
+     * The header read is the mutex: it happens INSIDE the transaction with
+     * lockForUpdate(), so a second Approve that arrives while the first is still
+     * posting blocks on that row, then sees POSTED and returns without writing.
+     * Reading (and status-checking) the header before opening the transaction let
+     * two concurrent requests both pass the POSTED check and both post ADJ rows.
      */
     public function approveStockTake($docno, $cg = null, $branch = null)
     {
         $cg = $cg ?: ($this->dedicatedConnection ?? null);
         $branch = $branch ?: (Auth::check() ? Auth::user()->branch : null);
-
-        $head = T_RCV_HEAD::on($cg)->where('TRCV_DOCNO', $docno)->first();
-
-        if (empty($head)) {
-            return [false, "Stock take batch {$docno} not found."];
-        }
-        if ($head->TRCV_STK_STATUS === 'POSTED') {
-            return [true, "Stock take {$docno} was already posted."];
-        }
-        if ($head->TRCV_STK_STATUS !== 'PENDING_APPROVAL') {
-            return [false, "Stock take {$docno} is in state {$head->TRCV_STK_STATUS} and cannot be approved."];
-        }
-
-        $review = $this->stockTakeReview($docno, $cg, $branch);
-
-        // Cloudflare guard: refuse a batch too large to post in one request.
-        if ($refusal = $this->syncPostGuard('Stock take batch', $docno, $review->count())) {
-            return [false, $refusal];
-        }
-
-        // Pre-validate: a counted negative target is invalid...
-        foreach ($review as $r) {
-            if ($r['would_drive_negative']) {
-                return [false, "Item {$r['item']} at {$r['loc']}: counted quantity cannot be negative."];
-            }
-        }
-
         $by = Auth::check() ? Auth::user()->nick_name : null;
 
-        DB::connection($cg)->transaction(function () use ($cg, $docno, $head, $branch, $by, $review) {
+        $result = DB::connection($cg)->transaction(function () use ($cg, $docno, $branch, $by) {
+            $head = T_RCV_HEAD::on($cg)
+                ->where('TRCV_DOCNO', $docno)
+                ->lockForUpdate()
+                ->first();
+
+            if (empty($head)) {
+                return [false, "Stock take batch {$docno} not found."];
+            }
+            if ($head->TRCV_STK_STATUS === 'POSTED') {
+                return [true, "Stock take {$docno} was already posted."];
+            }
+            if ($head->TRCV_STK_STATUS !== 'PENDING_APPROVAL') {
+                return [false, "Stock take {$docno} is in state {$head->TRCV_STK_STATUS} and cannot be approved."];
+            }
+
+            $review = $this->stockTakeReview($docno, $cg, $branch);
+
+            // Cloudflare guard: refuse a batch too large to post in one request.
+            if ($refusal = $this->syncPostGuard('Stock take batch', $docno, $review->count())) {
+                return [false, $refusal];
+            }
+
+            // Pre-validate: a counted negative target is invalid...
+            foreach ($review as $r) {
+                if ($r['would_drive_negative']) {
+                    return [false, "Item {$r['item']} at {$r['loc']}: counted quantity cannot be negative."];
+                }
+            }
+
             foreach ($review as $r) {
                 $qty = abs($r['diff']);
 
@@ -178,7 +185,7 @@ trait StockTakeApprovalTraits
                 // the unbarcoded pool (id_reff IS NULL).
 
                 // ADJ-OUT removes surplus; ADJ-INC adds deficit. Exactly the
-                // semantics StockInventoryChunkJob used - just gated by approval.
+                // semantics used before - just gated by approval.
                 C_ITRN::on($cg)->create([
                     'CITRN_BRANCH' => $branch,
                     'CITRN_LOCCD' => $r['loc'],
@@ -201,7 +208,14 @@ trait StockTakeApprovalTraits
                 'TRCV_STK_POSTED_AT' => date('Y-m-d H:i:s'),
                 'updated_by' => $by,
             ]);
+
+            return [true, null];
         });
+
+        // The loser of a race returns POSTED here and never reaches the log.
+        if (!empty($result[1])) {
+            return $result;
+        }
 
         $posted = DB::connection($cg)->table('C_ITRN')
             ->where('CITRN_DOCNO', $docno)

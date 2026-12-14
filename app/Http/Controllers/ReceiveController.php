@@ -10,6 +10,7 @@ use App\Models\T_DLVORDDETA;
 use App\Models\T_RCV_BC_DETAIL;
 use App\Models\T_RCV_DETAIL;
 use App\Models\T_RCV_HEAD;
+use App\Models\User;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Exception;
 use Illuminate\Http\Exceptions\HttpResponseException;
@@ -29,6 +30,22 @@ class ReceiveController extends Controller
     use gencodeTraits, LocationTraits;
 
     protected $dedicatedConnection;
+
+    /**
+     * Document forms that must never be a barcode source.
+     *
+     * ADJ-INC / ADJ-OUT are stock adjustment documents, not receipts: the stock
+     * behind them was already counted in or out by whoever made the adjustment,
+     * so a label printed off an ADJ pool re-labels a quantity that never arrived
+     * through receiving. Measured on production after t_3437afbb stripped the
+     * duplicate barcodes: the "Tersedia" pool held 6.570,43 of ADJ-INC and every
+     * one of those rows was a cleaned-up duplicate.
+     *
+     * Shared by the picker (unbarcodedSourcePools) and the submit path
+     * (lockUnbarcodedStock) so a direct POST naming an ADJ docno is rejected,
+     * not merely hidden from the list.
+     */
+    private const NON_RECEIVING_FORMS = ['ADJ-INC', 'ADJ-OUT'];
 
     public function __construct()
     {
@@ -363,6 +380,7 @@ class ReceiveController extends Controller
             'TRCV_RCVCD' => $request->TRCV_RCVCD,
             'TRCV_SUPCD' => $request->TRCV_SUPCD,
             'TRCV_ISSUDT' => $request->TRCV_ISSUDT,
+            'TRCV_REMARK' => $request->TRCV_REMARK,
             'created_by' => Auth::user()->nick_name,
             'TRCV_BRANCH' => Auth::user()->branch
         ];
@@ -456,6 +474,7 @@ class ReceiveController extends Controller
             'created_by' => Auth::user()->nick_name,
             'TRCV_DOCNO' => $request->TRCV_DOCNO,
             'TRCV_REFFNO' => $request->TRCV_REFFNO,
+            'TRCV_REMARK' => $request->TRCV_REMARK,
         ]);
 
         T_RCV_DETAIL::on($this->dedicatedConnection)->where('id_header', $head->id)->delete();
@@ -543,6 +562,7 @@ class ReceiveController extends Controller
             "TRCV_ISSUDT",
             "TRCV_REFFNO",
             "TRCV_DOCNO",
+            "TRCV_REMARK",
             DB::raw("CASE WHEN MSUP_SUPCD IS NULL THEN MCUS_CUSCD ELSE MSUP_SUPCD END AS MSUP_SUPCD"),
             // Last fallback is the raw TRCV_SUPCD: a header whose party exists in
             // neither master still has an invoice code, and an empty Name column
@@ -1037,6 +1057,10 @@ class ReceiveController extends Controller
             ->where('CITRN_FORM', $form)
             ->where('CITRN_LOCCD', $loc)
             ->where('CITRN_BRANCH', $branch)
+            // Adjustment documents are not receipts - see NON_RECEIVING_FORMS.
+            // Without this the submit path would happily label ADJ stock the
+            // picker no longer offers.
+            ->whereNotIn('CITRN_FORM', self::NON_RECEIVING_FORMS)
             ->whereNull('id_reff')
             ->where('CITRN_ITMQT', '>', 0)
             ->orderBy('id')
@@ -1095,9 +1119,10 @@ class ReceiveController extends Controller
      * (saveDirectBarcode) re-checks availability under lockForUpdate, so this is
      * a hint list, never a reservation.
      *
-     * The predicate is deliberately the same four conditions as
-     * lockUnbarcodedStock() - same branch, same location, same id_reff IS NULL,
-     * same qty > 0 - so anything shown here is a valid submit candidate. A pool
+     * The predicate is deliberately the same conditions as lockUnbarcodedStock()
+     * - same branch, same location, same id_reff IS NULL, same qty > 0, same
+     * NON_RECEIVING_FORMS exclusion - so anything shown here is a valid submit
+     * candidate. A pool
      * is the full ownership key (docno, form, item, location, branch); the item
      * is not summed across documents because one document's stock may not be
      * labelled by another document's request.
@@ -1121,6 +1146,9 @@ class ReceiveController extends Controller
             })
             ->where('C_ITRN.CITRN_BRANCH', $branch)
             ->where('C_ITRN.CITRN_LOCCD', $loc)
+            // ADJ-INC / ADJ-OUT are adjustments, not receipts: they are not a
+            // legal barcode source (see NON_RECEIVING_FORMS).
+            ->whereNotIn('C_ITRN.CITRN_FORM', self::NON_RECEIVING_FORMS)
             ->whereNull('C_ITRN.id_reff')
             ->where('C_ITRN.CITRN_ITMQT', '>', 0)
             ->when($term !== '', function ($w) use ($term) {
@@ -1363,6 +1391,49 @@ class ReceiveController extends Controller
 
         $barcode = DNS1D::getBarcodePNG($header->TRCV_RCVCD, 'C39+', 1, 40);
 
+        // Signature names come from the Receipt Approval block in
+        // Company > Company Profile (M_GENCODE APPROVAL_SETUP_RECEIPT) - the same
+        // mechanism quotation/PO/SJ use. isOwnApproval resolves to the user who
+        // created the document (created_by nick_name), exactly like
+        // QuotationController:612 and PurchaseController:709 - not whoever is
+        // printing. A username entry or supplier/customer is the receiver.
+        // No setup row = both lines blank, never a failed print.
+        $receiptApproval = $this->getGencode(
+            base64_encode('APPROVAL_SETUP'),
+            base64_encode('receipt'),
+            Crypt::encryptString($this->dedicatedConnection)
+        );
+
+        $signPembuat = '';
+        $signPenerima = '';
+        $signRemarks = '';
+        foreach (json_decode($receiptApproval['MGECD_DESC'] ?? '[]', true) ?: [] as $entry) {
+            if (!empty($entry['isEmptyApproval'])) {
+                continue; // deliberately unsigned
+            }
+
+            if (!empty($entry['isOwnApproval'])) {
+                if ($signPembuat === '') {
+                    $creatorNick = $header->created_by ?: $header->TRCV_SUBMITTED_BY;
+                    $signPembuat = optional(User::where('nick_name', $creatorNick)->first())->name
+                        ?: ($creatorNick ?? '');
+                }
+                continue;
+            }
+
+            $approverName = null;
+            if (!empty($entry['isSupplierOrCustApproval'])) {
+                $approverName = $isReturn ? ($customer->MCUS_CUSNM ?? '') : ($vendor->MSUP_SUPNM ?? '');
+            } elseif (!empty($entry['username'])) {
+                $approverName = optional(User::where('id', $entry['username'])->first())->name;
+            }
+
+            if (!empty($approverName) && $signPenerima === '') {
+                $signPenerima = $approverName;
+                $signRemarks = $entry['remarks'] ?? '';
+            }
+        }
+
         $pdf = Pdf::loadView('pdf.debitOrder', [
             'header' => $header,
             'items' => $items,
@@ -1376,6 +1447,9 @@ class ReceiveController extends Controller
             'vendorTel' => ($isReturn ? ($customer->MCUS_TELNO ?? '') : ($vendor->MSUP_TELNO ?? '')),
             'vendorFax' => $vendor->MSUP_FAXNO ?? '',
             'purchaseRep' => $header->TRCV_SUBMITTED_BY ?: ($header->created_by ?? ''),
+            'signPembuat' => $signPembuat,
+            'signPenerima' => $signPenerima,
+            'signRemarks' => $signRemarks,
             'scheduleDate' => $purchaseOrder->TPCHORD_DLVDT ?? '',
             'page' => '1',
             'printedAt' => date('d-m-Y H:i'),

@@ -797,6 +797,9 @@ class ReceiveController extends Controller
             })
             ->where('TRCV_BRANCH', Auth::user()->branch)
             ->where('TRCV_RCVCD', 'NOT LIKE', 'STK%')
+            // Outgoing Return only returs PO receipts; customer receipts
+            // (TRCV_SUPCD holding a CUST code, no M_SUP row) are excluded.
+            ->whereNotNull('MSUP_SUPCD')
             ->groupBy(
                 "T_RCV_HEAD.id",
                 "MSUP_SUPNM",

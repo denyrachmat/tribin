@@ -439,6 +439,8 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('quotation', [QuotationController::class, 'formReport']);
             Route::get('received-order', [ReceiveOrderController::class, 'formReport']);
             Route::get('maintenance-schedule', [MaintenanceController::class, 'formReport']);
+            Route::get('form-return', [DeliveryController::class, 'formReturnForm']);
+            Route::get('form-return-options', [DeliveryController::class, 'formReturnOptions']);
         });
 
         Route::prefix('report')->group(function () {
@@ -447,6 +449,9 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('received-order', [ReceiveOrderController::class, 'report']);
             Route::get('stock-status', [InventoryController::class, 'report']);
             Route::get('stock-ledger', [InventoryController::class, 'reportLedger']);
+            // No. DO Return can carry a '/' suffix separator ('SP-26-0897/7'), so the
+            // segment must swallow slashes -- {doc} alone stops at the first '/' and 404s.
+            Route::get('formReturn/{doc}', [DeliveryController::class, 'formReturn'])->where('doc', '.*');
         });
 
         # Terkait Rejection

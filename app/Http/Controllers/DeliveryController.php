@@ -38,6 +38,7 @@ use App\Support\Solar\SolarRateResolver;
 use App\Models\hrm\HRMEmployee;
 
 use Barryvdh\DomPDF\Facade\Pdf;
+use Milon\Barcode\Facades\DNS1DFacade as DNS1D;
 
 class DeliveryController extends Controller
 {
@@ -3461,4 +3462,169 @@ class DeliveryController extends Controller
             ->get();
         return ['data' => $data];
     }
+
+    /**
+     * Print Form Return (outgoing Return, TDLVORD_TYPE = 3) PDF for one document.
+     *
+     * Sources: T_DLVORDHEAD (document, keyed by No. DO Return TDLVORD_DLVCD),
+     * T_DLVORDDETA (items), M_ITM (item name/UOM; TDLVORDDETA_ITMCD holds the
+     * item NAME, the real code sits in TDLVORDDETA_ITMCD_ACT), M_SUP via
+     * TDLVORD_CUSCD (return docs store the supplier code in the party column).
+     * No T_RCV_* table is read: the outgoing Return document is self-contained.
+     */
+    /**
+     * Options for the Print Form Return autocomplete: outgoing Return documents
+     * (TDLVORD_TYPE = 3) of the user's branch, optionally narrowed by q on the
+     * document number or the supplier name.
+     */
+    function formReturnOptions(Request $request)
+    {
+        $q = trim((string) $request->q);
+
+        $query = T_DLVORDHEAD::on($this->dedicatedConnection)
+            ->select(
+                'TDLVORD_DLVCD',
+                'TDLVORD_ISSUDT',
+                'TDLVORD_CUSCD',
+                'MSUP_SUPNM'
+            )
+            ->leftJoin('M_SUP', function ($join) {
+                $join->on('TDLVORD_CUSCD', '=', 'MSUP_SUPCD')
+                    ->on('TDLVORD_BRANCH', '=', 'MSUP_BRANCH');
+            })
+            ->where('TDLVORD_BRANCH', Auth::user()->branch)
+            ->where('TDLVORD_TYPE', 3);
+
+        if ($q !== '') {
+            $query->where(function ($w) use ($q) {
+                $w->where('TDLVORD_DLVCD', 'like', "%{$q}%")
+                    ->orWhere('MSUP_SUPNM', 'like', "%{$q}%");
+            });
+        }
+
+        $rows = $query->orderBy('TDLVORD_ISSUDT', 'desc')
+            ->limit(50)
+            ->get();
+
+        return ['data' => $rows->map(fn ($r) => [
+            'value' => $r->TDLVORD_DLVCD,
+            'label' => $r->TDLVORD_DLVCD,
+            'date' => $r->TDLVORD_ISSUDT,
+            'supplier' => $r->MSUP_SUPNM,
+        ])->values()];
+    }
+
+    function formReturnForm()
+    {
+        return view('tribinapp_layouts', ['routeApp' => 'formReturn']);
+    }
+
+    function formReturn($doc)
+    {
+        $header = T_DLVORDHEAD::on($this->dedicatedConnection)
+            ->where('TDLVORD_DLVCD', $doc)
+            ->where('TDLVORD_TYPE', 3)
+            ->where('TDLVORD_BRANCH', Auth::user()->branch)
+            ->first();
+
+        if (!$header) {
+            abort(404, 'Return document not found');
+        }
+
+        $supplier = M_SUP::on($this->dedicatedConnection)
+            ->where('MSUP_SUPCD', $header->TDLVORD_CUSCD)
+            ->where('MSUP_BRANCH', $header->TDLVORD_BRANCH)
+            ->first();
+
+        $items = T_DLVORDDETA::on($this->dedicatedConnection)
+            ->select(
+                'TDLVORDDETA_ITMCD_ACT',
+                'TDLVORDDETA_ITMCD',
+                'MITM_ITMNM',
+                'MITM_STKUOM',
+                'TDLVORDDETA_ITMQT',
+                'TDLVORDDETA_PRC',
+                'T_DLVORDDETA.created_by'
+            )
+            ->leftJoin('M_ITM', function ($join) {
+                $join->on('TDLVORDDETA_ITMCD_ACT', '=', 'MITM_ITMCD')
+                    ->on('TDLVORDDETA_BRANCH', '=', 'MITM_BRANCH');
+            })
+            ->where('TDLVORDDETA_DLVCD', $doc)
+            ->where('TDLVORDDETA_BRANCH', $header->TDLVORD_BRANCH)
+            ->whereNull('T_DLVORDDETA.deleted_at')
+            ->orderBy('T_DLVORDDETA.id')
+            ->get();
+
+        $barcode = DNS1D::getBarcodePNG($header->TDLVORD_DLVCD, 'C39+', 1, 40);
+
+        // Signature names come from the Return Supp. Form Approval block in
+        // Company > Company Profile (M_GENCODE APPROVAL_SETUP_RETURN_SUPP_FORM) -
+        // same mechanism the old Debit Order used for Receipt Approval.
+        // isOwnApproval resolves to whoever created the document; a username
+        // entry or the supplier is the receiver. No setup row = both lines blank.
+        $returnApproval = $this->getGencode(
+            base64_encode('APPROVAL_SETUP'),
+            base64_encode('return_supp_form'),
+            Crypt::encryptString($this->dedicatedConnection)
+        );
+
+        $signPembuat = '';
+        $signPenerima = '';
+        $signRemarks = '';
+        foreach (json_decode($returnApproval['MGECD_DESC'] ?? '[]', true) ?: [] as $entry) {
+            if (!empty($entry['isEmptyApproval'])) {
+                continue; // deliberately unsigned
+            }
+
+            if (!empty($entry['isOwnApproval'])) {
+                if ($signPembuat === '') {
+                    $creatorNick = optional($items->first())->created_by ?: $header->updated_by;
+                    $signPembuat = optional(User::where('nick_name', $creatorNick)->first())->name
+                        ?: ($creatorNick ?? '');
+                }
+                continue;
+            }
+
+            $approverName = null;
+            if (!empty($entry['isSupplierOrCustApproval'])) {
+                $approverName = $supplier->MSUP_SUPNM ?? '';
+            } elseif (!empty($entry['username'])) {
+                $approverName = optional(User::where('id', $entry['username'])->first())->name;
+            }
+
+            if (!empty($approverName) && $signPenerima === '') {
+                $signPenerima = $approverName;
+                $signRemarks = $entry['remarks'] ?? '';
+            }
+        }
+
+        $pdf = Pdf::loadView('pdf.formReturn', [
+            'header' => $header,
+            'items' => $items,
+            'barcode' => $barcode,
+            'partyLabel' => 'Supplier',
+            'vendorName' => $supplier->MSUP_SUPNM ?? '',
+            'vendorAddress' => array_values(array_filter(
+                preg_split('/\r?\n/', (string) ($supplier->MSUP_ADDR1 ?? '')) ?: []
+            )),
+            'vendorTel' => $supplier->MSUP_TELNO ?? '',
+            'vendorFax' => $supplier->MSUP_FAXNO ?? '',
+            'purchaseRep' => optional($items->first())->created_by ?: '',
+            'signPembuat' => $signPembuat,
+            'signPenerima' => $signPenerima,
+            'signRemarks' => $signRemarks,
+            'scheduleDate' => $header->TDLVORD_ISSUDT,
+            'page' => '1',
+            'printedAt' => date('d-m-Y H:i'),
+            'fillerRows' => 0,
+        ])->setPaper('a4');
+
+        $pdf->render();
+        $pageCount = $pdf->getDomPDF()->getCanvas()->get_page_count();
+
+        return $pdf->download('form-return-' . preg_replace('/[^A-Za-z0-9]+/', '-', $header->TDLVORD_DLVCD) . '.pdf')
+            ->header('X-PDF-Pages', (string) $pageCount);
+    }
+
 }

@@ -25,6 +25,7 @@ use Codedge\Fpdf\Fpdf\Fpdf;
 use App\Models\T_DLVSJDETA;
 use App\Models\CompanyGroup;
 use App\Models\M_TAX;
+use App\Models\M_SUP;
 use App\Models\T_DLVPAYDETA;
 use App\Models\T_DLVACCESSORY;
 use App\Models\M_COND_GROUP;
@@ -2433,6 +2434,7 @@ class InvoiceController extends Controller
                 'MCUS_TELNO',
                 'TDLVORD_INVCD',
                 'TDLVORD_TYPE',
+                'TDLVORD_CUSCD',
                 'TDLVORD_LINE',
                 'TQUO_PROJECT_LOCATION',
                 DB::raw('MIN(TSLODETA_PERIOD_FR) AS TSLODETA_PERIOD_FR'),
@@ -2494,6 +2496,7 @@ class InvoiceController extends Controller
                 'MCUS_TELNO',
                 'TDLVORD_INVCD',
                 'TDLVORD_TYPE',
+                'TDLVORD_CUSCD',
                 'TDLVORD_LINE',
                 'TQUO_PROJECT_LOCATION',
                 'TSLODETA_PRC',
@@ -2512,6 +2515,20 @@ class InvoiceController extends Controller
 
         if (!$RSHeader) {
             abort(404, 'Surat Jalan not found');
+        }
+
+        // Return PO (type 3): TDLVORD_CUSCD holds a supplier code, so the M_CUS
+        // join misses and "Kepada" prints blank. Show the supplier instead.
+        if ((int) $RSHeader->TDLVORD_TYPE === 3) {
+            $sup = M_SUP::on($this->dedicatedConnection)
+                ->where('MSUP_SUPCD', $RSHeader->TDLVORD_CUSCD)
+                ->where('MSUP_BRANCH', Auth::user()->branch)
+                ->first();
+            if ($sup) {
+                $RSHeader->MCUS_CUSNM = $sup->MSUP_SUPNM;
+                $RSHeader->MCUS_ADDR1 = $sup->MSUP_ADDR1;
+                $RSHeader->MCUS_TELNO = $sup->MSUP_TELNO;
+            }
         }
 
         // Surat Jalan Ambil is dated by the goods-receipt row. A missing TRCV_ISSUDT

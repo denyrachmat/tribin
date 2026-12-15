@@ -326,6 +326,9 @@ const condButton = (btn, data) => {
   }
 
   if (btn === "sj") {
+    // Return PO (type 3) never gets a T_DLVSJDETA row (it comes from Outgoing
+    // Return, not from a customer delivery), but the driver still needs the SJ.
+    if (data.TDLVORD_TYPE === 3) return false;
     return data.TDLVORD_TYPE !== 4 && data.TDLVORD_TYPE !== 5 && data.dlvsj.length === 0;
   }
 };

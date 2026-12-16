@@ -187,6 +187,17 @@
               />
             </div>
           </div>
+          <div class="row q-col-gutter-md q-pt-md">
+            <div class="col">
+              <q-input
+                label="Remark"
+                dense
+                filled
+                maxlength="255"
+                v-model="header.TRCV_REMARK"
+              />
+            </div>
+          </div>
         </fieldset>
 
         <div class="row q-py-md">
@@ -353,6 +364,7 @@ const header = ref({
   TRCV_ISSUDT: "",
   TRCV_REFFNO: "",
   TRCV_DOCNO: "",
+  TRCV_REMARK: "",
 });
 
 const inctype = ref(1);
@@ -377,6 +389,7 @@ onMounted(async () => {
       TRCV_ISSUDT: props.dataHeader.TRCV_ISSUDT,
       TRCV_REFFNO: props.dataHeader.TRCV_REFFNO,
       TRCV_DOCNO: props.dataHeader.TRCV_DOCNO,
+      TRCV_REMARK: props.dataHeader.TRCV_REMARK,
     };
 
     inctype.value = props.dataHeader.RCV_STATE;
@@ -398,6 +411,7 @@ const clearForm = () => {
     TRCV_ISSUDT: "",
     TRCV_REFFNO: "",
     TRCV_DOCNO: "",
+    TRCV_REMARK: "",
   };
   listDet.value = [];
 };

@@ -8,10 +8,15 @@
   >
     <q-card class="q-dialog-plugin bg-white q-pa-sm">
       <q-card-section>
-        <div class="text-h6">RO Maintenance</div>
+        <div class="text-h6">
+          {{ props.preview ? "Preview RO" : "RO Maintenance" }}
+        </div>
       </q-card-section>
 
-      <q-card-section class="q-pa-sm">
+      <!-- inert while previewing: blocks click, focus and typing for the whole
+           form subtree (stronger than per-control :disable), so a preview can
+           never change a field nor reach the save path. -->
+      <q-card-section class="q-pa-sm" :inert="props.preview">
         <fieldset style="border: 1px black solid; border-radius: 10px">
           <legend style="margin-left: 1em; padding: 0.2em 0.8em">
             <b>Header</b>
@@ -457,14 +462,19 @@
       </q-card-section>
 
       <q-card-actions align="right">
-        <q-btn
-          label="OK"
-          color="primary"
-          @click="onSubmitData()"
-          :disable="stateSubmit"
-          :loading="loading"
-        />
-        <q-btn flat label="Cancel" color="red" @click="onDialogCancel" />
+        <template v-if="props.preview">
+          <q-btn flat label="Close" color="primary" @click="onDialogCancel" />
+        </template>
+        <template v-else>
+          <q-btn
+            label="OK"
+            color="primary"
+            @click="onSubmitData()"
+            :disable="stateSubmit"
+            :loading="loading"
+          />
+          <q-btn flat label="Cancel" color="red" @click="onDialogCancel" />
+        </template>
       </q-card-actions>
     </q-card>
   </q-dialog>
@@ -480,6 +490,7 @@ const $q = useQuasar();
 const props = defineProps({
   sloHeader: String,
   isRecreate: Boolean,
+  preview: Boolean,
 });
 
 const forms = ref({
@@ -789,7 +800,8 @@ const getDefaultTax = async () => {
     .then((val) => {
       loading.value = false;
       console.log(val)
-      if (val.data.CODE_VALUE && !forms.value.TAX_CODE) {
+      // a preview shows the stored document verbatim - no default injected
+      if (!props.preview && val.data.CODE_VALUE && !forms.value.TAX_CODE) {
         isUsingTax.value = true;
         forms.value.TAX_CODE = val.data.CODE_VALUE;
       }

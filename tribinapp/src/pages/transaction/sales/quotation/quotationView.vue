@@ -106,6 +106,15 @@
                 >
                   <q-tooltip>Print this quotation</q-tooltip>
                 </q-btn>
+                <q-btn
+                  flat
+                  color="teal"
+                  icon="visibility"
+                  @click="onClickPreview(props.row.TQUO_QUOCD)"
+                  dense
+                >
+                  <q-tooltip>Preview this quotation (read-only)</q-tooltip>
+                </q-btn>
               </q-td>
               <q-td v-for="col in props.cols" :key="col.name" :props="props">
                 {{ col.value }}
@@ -224,6 +233,16 @@ const onClickEdit = (val) => {
     // persistent: true,
   }).onOk(async (val) => {
     dataQuo();
+  });
+};
+
+const onClickPreview = (val) => {
+  $q.dialog({
+    component: quotationCreate,
+    componentProps: {
+      quoHeader: val,
+      preview: true,
+    },
   });
 };
 

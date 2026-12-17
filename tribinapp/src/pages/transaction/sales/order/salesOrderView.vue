@@ -123,6 +123,15 @@
                 >
                   <q-tooltip>{{ "Print Proforma Invoice" }}</q-tooltip>
                 </q-btn>
+                <q-btn
+                  flat
+                  color="teal"
+                  icon="visibility"
+                  @click="onClickPreview(props.row.TSLO_SLOCD)"
+                  dense
+                >
+                  <q-tooltip>Preview this RO (read-only)</q-tooltip>
+                </q-btn>
               </q-td>
               <q-td v-for="col in props.cols" :key="col.name" :props="props">
                 {{ col.value }}
@@ -231,6 +240,16 @@ const onClickEdit = (val) => {
     // persistent: true,
   }).onOk(async (val) => {
     dataRo();
+  });
+};
+
+const onClickPreview = (val) => {
+  $q.dialog({
+    component: salesOrderCreate,
+    componentProps: {
+      sloHeader: val,
+      preview: true,
+    },
   });
 };
 

@@ -10,11 +10,41 @@
     <q-card class="q-dialog-plugin bg-white q-pa-sm">
       <q-card-section>
         <div class="text-h6">
-          {{ props.quoHeader ? "Edit " : "Create " }} Quotation
+          {{
+            props.preview ? "Preview " : props.quoHeader ? "Edit " : "Create "
+          }}
+          Quotation
         </div>
       </q-card-section>
 
-      <q-card-section class="q-pa-sm">
+      <!-- Preview-only: the condition group picked at create time. Sits outside
+           the inert section so the list can still be opened read-only. -->
+      <q-card-section v-if="props.preview" class="q-pa-sm">
+        <div class="row items-center">
+          <div class="col">
+            <q-item-label caption>Conditions Group</q-item-label>
+            <div class="text-subtitle1">{{ quotationGroupConditionsName }}</div>
+          </div>
+          <div class="col-auto">
+            <q-btn
+              flat
+              icon="visibility"
+              color="indigo"
+              label="View Conditions"
+              @click="onClickViewListConditions"
+            >
+              <q-badge color="red" floating>{{
+                quotationConditions.length
+              }}</q-badge>
+            </q-btn>
+          </div>
+        </div>
+      </q-card-section>
+
+      <!-- inert while previewing: blocks click, focus and typing for the whole
+           form subtree (stronger than per-control :disable), so a preview can
+           never change a field nor reach the save path. -->
+      <q-card-section class="q-pa-sm" :inert="props.preview">
         <fieldset style="border: 1px black solid; border-radius: 10px">
           <legend style="margin-left: 1em; padding: 0.2em 0.8em">
             <b>Header</b>
@@ -434,14 +464,19 @@
       </q-card-section>
 
       <q-card-actions align="right">
-        <q-btn
-          label="OK"
-          color="primary"
-          @click="onSubmitData()"
-          :disable="stateSubmit"
-          :loading="loading"
-        />
-        <q-btn flat label="Cancel" color="red" @click="onDialogCancel" />
+        <template v-if="props.preview">
+          <q-btn flat label="Close" color="primary" @click="onDialogCancel" />
+        </template>
+        <template v-else>
+          <q-btn
+            label="OK"
+            color="primary"
+            @click="onSubmitData()"
+            :disable="stateSubmit"
+            :loading="loading"
+          />
+          <q-btn flat label="Cancel" color="red" @click="onDialogCancel" />
+        </template>
       </q-card-actions>
     </q-card>
   </q-dialog>
@@ -485,6 +520,7 @@ const store = masterDataStore();
 
 const props = defineProps({
   quoHeader: String,
+  preview: Boolean,
 });
 
 onMounted(async () => {
@@ -513,6 +549,10 @@ onMounted(async () => {
     await getSavedData(props.quoHeader);
   }
 
+  if (props.preview) {
+    await getCondGroupList();
+  }
+
   dataSrv();
 });
 
@@ -525,6 +565,19 @@ const quotationSubject = ref("");
 const quotationProjectLocation = ref("");
 const quotationGroupConditions = ref("");
 const quotationConditions = ref([]);
+// Preview only: the stored TQUOCOND_GROUP holds the group name; resolve the
+// live MCONDITION_RPT_STAT from the existing group endpoint so a renamed group
+// still shows its current name, falling back to the stored value.
+const condGroupList = ref([]);
+const quotationGroupConditionsName = computed(() => {
+  if (!quotationGroupConditions.value) return "-";
+  const hit = condGroupList.value.find(
+    (row) =>
+      row.MCONDITION_RPT_STAT === quotationGroupConditions.value ||
+      row.MCOND_GRPNM === quotationGroupConditions.value
+  );
+  return hit ? hit.MCONDITION_RPT_STAT : quotationGroupConditions.value;
+});
 const quotationType = ref(1);
 const quotationServPrice = ref(0);
 const payment = ref([]);
@@ -769,6 +822,17 @@ const onClickConditions = () => {
     quotationGroupConditions.value = val.MCONDITION_RPT_STAT;
     quotationConditions.value = val.group;
   });
+};
+
+const getCondGroupList = async () => {
+  await api
+    .get("master/conditions/getdataGroup/quo")
+    .then((response) => {
+      condGroupList.value = response.data.data || [];
+    })
+    .catch(() => {
+      condGroupList.value = [];
+    });
 };
 
 const onClickViewListConditions = () => {

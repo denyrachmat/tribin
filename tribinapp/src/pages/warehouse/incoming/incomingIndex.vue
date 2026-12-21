@@ -158,6 +158,15 @@
                 </q-btn>
                 <q-btn
                   flat
+                  color="indigo"
+                  icon="picture_as_pdf"
+                  @click="onPrintDebitOrder(props.row.id)"
+                  dense
+                >
+                  <q-tooltip>Print Debit Order</q-tooltip>
+                </q-btn>
+                <q-btn
+                  flat
                   :color="bcLen(props.row) == 0 ? 'grey' : 'green'"
                   icon="print"
                   @click="onPrintBarcode(props.row.bc)"
@@ -355,6 +364,23 @@ const onPrintSJAmbil = async (val) => {
       notifyPrintError(e);
     });
 }
+
+const onPrintDebitOrder = async (id) => {
+  loading.value = true;
+  await api_web
+    .get(`receive/debitOrder/${btoa(String(id))}`, { responseType: "blob" })
+    .then((response) => {
+      loading.value = false;
+      const url = URL.createObjectURL(
+        new Blob([response.data], { type: "application/pdf" })
+      );
+      window.open(url, "_blank");
+    })
+    .catch((e) => {
+      loading.value = false;
+      notifyPrintError(e);
+    });
+};
 
 // The print endpoints reject with a plain {message} body (e.g. a Surat Jalan Ambil
 // whose receipt has no date); surface that text, not axios' "Request failed".

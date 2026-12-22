@@ -1,6 +1,7 @@
 import { boot } from 'quasar/wrappers'
 import axios from 'axios'
 import { Notify } from 'quasar'
+import { messagesFrom422 } from 'boot/apiErrorMessages'
 
 // const $q = useQuasar()
 
@@ -124,36 +125,20 @@ api_web.interceptors.response.use(function (response) {
     if (e.response.status == 422) {
       errorss = e.response.data;
       console.log(errorss);
-      // Some endpoints (delivery delete guards) return a plain string message
-      // plus an `errors` map; the string must not be walked as an object.
-      if (errorss && typeof errorss.message === "string" && !errorss.errors) {
-        Notify.create({ color: "negative", message: errorss.message });
-      } else if (errorss) {
-        Object.keys(errorss.errors).map((val) => {
-          errorss.errors[val].map((val_det) => {
-            Notify.create({
-              color: "negative",
-              message: val_det,
-            });
-          });
+      // 422 bodies arrive in three shapes: message as an errors map
+      // ({FIELD: [msg]}), message as a plain string plus an errors map, and an
+      // errors map alone. Walking `errorss.errors` directly threw a TypeError
+      // inside the interceptor, so Notify never ran and the caller's .catch()
+      // swallowed the failure (Re-create SO blocked by open DO looked silent).
+      const msgs422 = messagesFrom422(errorss);
+      for (const msg of msgs422) {
+        Notify.create({
+          color: "negative",
+          message: msg,
         });
-      } else {
-        if (blob) {
-          var decodedString = String.fromCharCode.apply(
-            null,
-            new Uint8Array(e.response.data)
-          );
-
-          Notify.create({
-            color: "negative",
-            message: decodedString,
-          });
-        } else {
-          Notify.create({
-            color: "negative",
-            message: "Undefined error!!",
-          });
-        }
+      }
+      if (msgs422.length === 0) {
+        Notify.create({ color: "negative", message: "Undefined error!!" });
       }
     }
 

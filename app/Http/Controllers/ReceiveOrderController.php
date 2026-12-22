@@ -353,11 +353,12 @@ class ReceiveOrderController extends Controller
                 if (!empty($unconfirmedDo)) {
                     $msg = 'SO ' . $baseSo . ' masih punya DO belum dikonfirmasi: '
                         . implode(', ', $unconfirmedDo) . '. Konfirmasi DO tersebut sebelum Re-create.';
-                    // Shape read by tribinapp/src/boot/axios.js: the 422 branch
-                    // iterates e.response.data.message as the errors map
-                    // (errors[key].map(...)), so the map must live under `message`.
+                    // message string + errors map: the shape api_web's 422
+                    // branch reads (errors[key].map) and the one the UI showed
+                    // before the shape was narrowed to a message map alone.
                     return response()->json([
-                        'message' => ['TSLO_SLOCD' => [$msg]],
+                        'message' => $msg,
+                        'errors' => ['TSLO_SLOCD' => [$msg]],
                     ], 422);
                 }
 
@@ -372,10 +373,10 @@ class ReceiveOrderController extends Controller
                     ->where('TSLO_BRANCH', Auth::user()->branch)
                     ->first();
                 if ($rootHead && trim((string) $request->TSLO_CUSCD) !== trim((string) $rootHead->TSLO_CUSCD)) {
+                    $cusMsg = 'Customer must match the renewed SO ' . $rootSo . ' (' . $rootHead->TSLO_CUSCD . ').';
                     return response()->json([
-                        'TSLO_CUSCD' => [
-                            'Customer must match the renewed SO ' . $rootSo . ' (' . $rootHead->TSLO_CUSCD . ').',
-                        ],
+                        'message' => $cusMsg,
+                        'errors' => ['TSLO_CUSCD' => [$cusMsg]],
                     ], 422);
                 }
                 // Order by the document code, not created_at: siblings are

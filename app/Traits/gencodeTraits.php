@@ -5,6 +5,7 @@ namespace App\Traits;
 use Illuminate\Http\Request;
 use App\Models\M_GENCODE;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\Auth;
 use DB;
 
 trait gencodeTraits
@@ -23,6 +24,8 @@ trait gencodeTraits
                 SELECT MGECD_VALUE FROM M_GENCODE
                 WHERE MGECD_CODE = mg.MGECD_VALUE
                 AND (MGECD_CG = mg.MGECD_CG OR MGECD_CG IS NULL)
+                AND (MGECD_BRANCH = mg.MGECD_BRANCH OR MGECD_BRANCH IS NULL)
+                LIMIT 1
             ) as CODE_VALUE'))
             ->from('M_GENCODE as mg')
             // ->leftjoin('M_GENCODE as mg2', 'mg.MGECD_VALUE', '=', 'mg2.MGECD_CODE')
@@ -111,6 +114,8 @@ trait gencodeTraits
                     'MGECD_DESC3' => isset($value['MGECD_DESC3']) ? $value['MGECD_DESC3'] : null,
                     'MGECD_ACTIVE' => $value['MGECD_ACTIVE'] ?? 1,
                     'MGECD_CG' => isset($value['MGECD_CG']) ? Crypt::decryptString($value['MGECD_CG']) : null,
+                    // Callers pass MGECD_BRANCH; list pages join on it, so persist it.
+                    'MGECD_BRANCH' => $value['MGECD_BRANCH'] ?? null,
                 ]);
             } else {
                 $gencode = M_GENCODE::where('MGECD_CODE', $value['MGECD_CODE'])
@@ -121,10 +126,22 @@ trait gencodeTraits
         return "Data Berhasil Disimpan";
     }
 
-    public function getGencodeData($code, $cg, $isSaved = false)
+    public function getGencodeData($code, $cg, $isSaved = false, $branch = null)
     {
+        // ponytail: default branch = logged-in user, so existing call sites keep
+        // working now that every row is per-branch. Ceiling: no Auth user (CLI)
+        // => no branch filter; pass $branch explicitly there.
+        if ($branch === null && Auth::check()) {
+            $branch = Auth::user()->branch;
+        }
+
+        // Family-exact prefix: 'po' must not swallow GEN_REF_POSGENCODE.
+        // The trailing '_' is a LIKE wildcard, so escape it.
+        $family = addcslashes('GEN_REF_' . $code . '_', '\\_%') . '%';
+
         $data = M_GENCODE::where('MGECD_CG', $cg)
-            ->where('MGECD_CODE', 'like', 'GEN_REF_' . $code . '%')
+            ->where('MGECD_CODE', 'like', $family)
+            ->when($branch !== null, fn($q) => $q->where('MGECD_BRANCH', $branch))
             ->orderBy('MGECD_CODE', 'asc')
             ->get();
 

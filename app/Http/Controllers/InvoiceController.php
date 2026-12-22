@@ -9,6 +9,7 @@ use App\Models\T_SRV_FIXDET;
 use Illuminate\Http\Request;
 use App\Models\T_DLVORDHEAD;
 use App\Models\T_DLVORDDETA;
+use App\Models\T_QUOPAYDETA;
 use App\Models\T_QUOHEAD;
 use App\Models\T_SLOHEAD;
 use App\Models\User;
@@ -148,16 +149,17 @@ class InvoiceController extends Controller
                 'TDLVSJDETA_ISSPLITSJ' => $request->TDLVSJDETA_ISSPLITSJ
             ]);
 
-            T_DLVPAYDETA::on($this->dedicatedConnection)->where('TDLVPAYDETA_DLVCD', $valueHead->TDLVORD_DLVCD)->delete();
+            // Kunci hapus HARUS sama dengan kunci simpan. Dulu hapus memakai DO
+            // penuh (SP-25-0083/1) sedangkan simpan memakai DO dasar
+            // (SP-25-0083), jadi simpan ulang menumpuk baris, bukan menggantikan.
+            $dataOrd = explode('/', $valueHead->TDLVORD_DLVCD);
+            $dlvCD = $valueHead->TDLVORD_REMARK == 'SERVICE-INTERNAL'
+                ? $valueHead->TDLVORD_DLVCD
+                : (count($dataOrd) > 0 ? $dataOrd[0] : $valueHead->TDLVORD_DLVCD);
+
+            T_DLVPAYDETA::on($this->dedicatedConnection)->where('TDLVPAYDETA_DLVCD', $dlvCD)->delete();
 
             foreach ($request->payment as $key => $valuePays) {
-                if ($valueHead->TDLVORD_REMARK == 'SERVICE-INTERNAL') {
-                    $dlvCD = $valueHead->TDLVORD_DLVCD;
-                } else {
-                    $dataOrd = explode('/', $valueHead->TDLVORD_DLVCD);
-                    $dlvCD = count($dataOrd) > 0 ? $dataOrd[0] : $valueHead->TDLVORD_DLVCD;
-                }
-
                 T_DLVPAYDETA::on($this->dedicatedConnection)->updateOrCreate([
                     'TDLVPAYDETA_DLVCD' => $dlvCD,
                     'TDLVPAYDETA_IDPAY' => $valuePays['TDLVPAYDETA_IDPAY'],
@@ -236,7 +238,15 @@ class InvoiceController extends Controller
         }
 
         if (!empty($request->searchBy)) {
-            $data->where($request->searchBy, 'like', '%' . $request->searchValue . '%');
+            if ($request->searchBy === 'DLVCD_OR_INVCD') {
+                // Satu kotak cari untuk nomor SP maupun nomor invoice.
+                $data->where(function ($q) use ($request) {
+                    $q->where('TDLVORD_INVCD', 'like', '%' . $request->searchValue . '%')
+                      ->orWhere('TDLVORD_DLVCD', 'like', '%' . $request->searchValue . '%');
+                });
+            } else {
+                $data->where($request->searchBy, 'like', '%' . $request->searchValue . '%');
+            }
         }
 
         if ($request->has('pagination') && !empty($request->pagination)) {
@@ -409,9 +419,18 @@ class InvoiceController extends Controller
                 LEFT JOIN T_SLOHEAD s ON s.TSLO_SLOCD = f.SLOCD
                 LEFT JOIN T_QUOHEAD q ON q.TQUO_QUOCD = s.TSLO_QUOCD
                 LEFT JOIN (
-                    SELECT TRCV_REFFNO AS rf, SUM(quantity) AS RCV_QT
-                    FROM T_RCV_HEAD
-                    INNER JOIN T_RCV_DETAIL ON T_RCV_DETAIL.id_header = T_RCV_HEAD.id
+                    -- Live rows only, customer returns only -- the same filters
+                    -- dataDetail uses, so a soft-deleted return no longer
+                    -- shows a delivered DO as fully returned.
+                    SELECT rh.TRCV_REFFNO AS rf, SUM(rd.quantity) AS RCV_QT
+                    FROM T_RCV_HEAD rh
+                    INNER JOIN T_RCV_DETAIL rd ON rd.id_header = rh.id
+                    LEFT JOIN M_SUP msp
+                           ON msp.MSUP_SUPCD = rh.TRCV_SUPCD
+                          AND msp.MSUP_BRANCH = rh.TRCV_BRANCH
+                    WHERE rh.deleted_at IS NULL
+                      AND rd.deleted_at IS NULL
+                      AND msp.MSUP_SUPCD IS NULL
                     GROUP BY 1
                 ) r ON r.rf = {$fam}
                 GROUP BY fam
@@ -427,6 +446,7 @@ class InvoiceController extends Controller
             'MCUS_CUSNM'        => 'g.cusnm',
             'TDLVORD_INVCD'     => 'g.invcd',
             'TDLVORD_CUSCD'     => 'g.cuscd',
+            'DLVCD_OR_INVCD'    => "CONCAT_WS(' ', g.invcd, g.fam)",
         ];
         $bindings = [self::SERVICE_ITEM_RX];
         if (!empty($request->searchValue)) {
@@ -467,7 +487,11 @@ class InvoiceController extends Controller
     {
         $sql = "
             SELECT
-                x.fam           AS TDLVORD_DLVCD,
+                -- A renewal row (SLOCD ending -NNN) is one rented unit, so the form must
+                -- send that unit's own document (SP-25-0610/2); sending the family
+                -- made dataDetail pull every sibling split into the item list.
+                CASE WHEN x.slocd REGEXP '-[0-9]{3}$' THEN x.docs ELSE x.fam END
+                                AS TDLVORD_DLVCD,
                 x.act           AS ITMCD,
                 x.q             AS TOT_DLV,
                 dh.issudt       AS TDLVORD_ISSUDT,
@@ -537,6 +561,19 @@ class InvoiceController extends Controller
                       WHERE UPPER(MITM_ITMNM) REGEXP ?
                   )
                   AND d.deleted_at IS NULL
+                  -- A renewal period re-bills the parent SO without moving
+                  -- stock (SLOCD ending -001 whose base SO is in the family), so it
+                  -- must not add to the returnable qty. Same rule the flat
+                  -- picker applies.
+                  AND (h.TDLVORD_TYPE IN (4, 5) OR NOT EXISTS (
+                      SELECT 1 FROM T_DLVORDDETA d2
+                      WHERE d.TDLVORDDETA_SLOCD REGEXP '-[0-9]{3}$'
+                        AND SUBSTRING_INDEX(d2.TDLVORDDETA_DLVCD, '/', 1)
+                            = SUBSTRING_INDEX(d.TDLVORDDETA_DLVCD, '/', 1)
+                        AND d2.TDLVORDDETA_SLOCD = LEFT(d.TDLVORDDETA_SLOCD,
+                                CHAR_LENGTH(d.TDLVORDDETA_SLOCD) - 4)
+                        AND d2.deleted_at IS NULL
+                  ))
                 GROUP BY 1, 3
             ) x
             JOIN (
@@ -554,13 +591,20 @@ class InvoiceController extends Controller
                 FROM T_DLVORDHEAD GROUP BY 1
             ) dh ON dh.fam = x.fam
             LEFT JOIN (
-                SELECT TRCV_REFFNO AS rf, d.item_code AS act, SUM(d.quantity) AS RCV_QT
-                FROM T_RCV_HEAD
-                INNER JOIN T_RCV_DETAIL d ON d.id_header = T_RCV_HEAD.id
+                -- Same filters as dataDetail / the flat picker.
+                SELECT rh.TRCV_REFFNO AS rf, rd.item_code AS act, SUM(rd.quantity) AS RCV_QT
+                FROM T_RCV_HEAD rh
+                INNER JOIN T_RCV_DETAIL rd ON rd.id_header = rh.id
+                LEFT JOIN M_SUP msp
+                       ON msp.MSUP_SUPCD = rh.TRCV_SUPCD
+                      AND msp.MSUP_BRANCH = rh.TRCV_BRANCH
+                WHERE rh.deleted_at IS NULL
+                  AND rd.deleted_at IS NULL
+                  AND msp.MSUP_SUPCD IS NULL
                 GROUP BY 1, 2
             ) r ON r.rf = x.fam AND r.act = x.act
             LEFT JOIN M_CUS c ON c.MCUS_CUSCD = dh.cus AND c.MCUS_BRANCH = dh.branch
-            LEFT JOIN M_ITM i ON i.MITM_ITMCD = x.act
+            LEFT JOIN M_ITM i ON i.MITM_ITMCD = x.act AND i.MITM_BRANCH = dh.branch
             LEFT JOIN T_SLOHEAD s ON s.TSLO_SLOCD = x.slocd
             LEFT JOIN T_QUOHEAD q ON q.TQUO_QUOCD = s.TSLO_QUOCD
             WHERE COALESCE(r.RCV_QT, 0) < x.q
@@ -572,11 +616,22 @@ class InvoiceController extends Controller
             'MCUS_CUSNM'    => 'dh.cus',
             'TDLVORD_INVCD' => 'dh.invcd',
             'TDLVORD_CUSCD' => 'dh.cus',
+            // Satu kotak cari: nomor SP maupun nomor invoice (JAT Invoice No).
+            'DLVCD_OR_INVCD' => "CONCAT_WS(' ', dh.invcd, x.fam)",
         ];
         $bindings = [self::SERVICE_ITEM_RX];
         if (!empty($request->searchValue)) {
             $col = $searchable[$request->searchBy] ?? 'x.fam';
-            $sql .= " AND {$col} LIKE ?";
+            // Users type the SJ number they hold (SP-26-1028/1), so a split
+            // child must match too, not only the family row.
+            $sql .= " AND ({$col} LIKE ? OR EXISTS (
+                SELECT 1 FROM T_DLVORDDETA dd
+                WHERE dd.TDLVORDDETA_DLVCD LIKE ?
+                  AND dd.deleted_at IS NULL
+                  AND (SUBSTRING_INDEX(dd.TDLVORDDETA_DLVCD, '/', 1) = x.fam
+                       OR dd.TDLVORDDETA_DLVCD = x.fam)
+            ))";
+            $bindings[] = '%' . trim($request->searchValue) . '%';
             $bindings[] = '%' . trim($request->searchValue) . '%';
         }
         $sql .= " ORDER BY GRP, dh.issudt DESC";
@@ -1233,6 +1288,14 @@ class InvoiceController extends Controller
 
         // Normalize keys (decode sekali)
         $dlvcds = collect($rows)->pluck('dlvcd')->filter()->unique()->values()->all();
+        // Pembayaran disimpan dengan kunci DO dasar; $dlvcds berisi DO penuh.
+        $baseDlvcds = array_values(array_unique(array_map(
+            function ($d) {
+                return explode('/', (string) $d)[0];
+            },
+            $dlvcds
+        )));
+
         $slocds = collect($rows)->pluck('slocd')->filter()->unique()->values()->all();
         $condgrps = collect($rows)->pluck('cond')->filter()->unique()->values()->all();
 
@@ -1327,7 +1390,7 @@ class InvoiceController extends Controller
                     DB::raw('SUBSTRING_INDEX(TDLVPAYDETA_DLVCD, "/", 1) as TDLVPAYDETA_DLVCD')
                 )
                 ->join('branch_payment_accounts', 'branch_payment_accounts.id', 'TDLVPAYDETA_IDPAY')
-                ->whereIn('TDLVPAYDETA_DLVCD', $dlvcds)
+                ->whereIn(DB::raw('SUBSTRING_INDEX(TDLVPAYDETA_DLVCD, "/", 1)'), $baseDlvcds)
                 ->get()
                 ->toArray();
 
@@ -1335,6 +1398,23 @@ class InvoiceController extends Controller
             foreach ($paymentsRows as $row) {
                 $k = $row['TDLVPAYDETA_DLVCD'];
                 $paymentsMap[$k][] = $row;
+            }
+
+            // Baris tersimpan dengan kunci DO dasar, pemanggil meminta kunci DO
+            // penuh (SP-25-0083/1). Alias-kan tiap DO yang diminta ke baris dasar
+            // miliknya supaya DO split tetap menemukan rekeningnya.
+            foreach ($dlvcds as $dv) {
+                $base = explode('/', $dv)[0];
+                if (!empty($paymentsMap[$base]) && empty($paymentsMap[$dv])) {
+                    $paymentsMap[$dv] = $paymentsMap[$base];
+                }
+
+                if (empty($paymentsMap[$dv])) {
+                    $fallback = $this->paymentAccountsFromQuotation($dv);
+                    if (!empty($fallback)) {
+                        $paymentsMap[$dv] = $fallback;
+                    }
+                }
             }
 
             $out['payment'] = $paymentsMap;
@@ -1820,6 +1900,56 @@ class InvoiceController extends Controller
         return $data;
     }
 
+    /**
+     * Rekening cadangan dari quotation saat DO belum punya rekening terpilih.
+     *
+     * Baris pembayaran hanya lahir kalau operator memilih rekening di form
+     * invoice. DO lama tidak punya baris itu, padahal quotation yang jadi
+     * asalnya sudah menyimpan pilihan rekening. Dibaca lewat
+     * T_DLVORDDETA_SLOCD -> T_SLOHEAD.TSLO_QUOCD -> T_QUOPAYDETA.
+     */
+    private function paymentAccountsFromQuotation(string $doc): array
+    {
+        $base = explode('/', $doc)[0];
+
+        $slocds = T_DLVORDDETA::on($this->dedicatedConnection)
+            ->where(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), $base)
+            ->pluck('TDLVORDDETA_SLOCD')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        if (empty($slocds)) {
+            return [];
+        }
+
+        $quocds = T_SLOHEAD::on($this->dedicatedConnection)
+            ->whereIn('TSLO_SLOCD', $slocds)
+            ->pluck('TSLO_QUOCD')
+            ->filter()
+            ->unique()
+            ->values()
+            ->all();
+
+        if (empty($quocds)) {
+            return [];
+        }
+
+        return T_QUOPAYDETA::on($this->dedicatedConnection)
+            ->select(
+                'branch_payment_accounts.*',
+                DB::raw('branch_payment_accounts.id as TDLVPAYDETA_IDPAY')
+            )
+            ->join('branch_payment_accounts', 'branch_payment_accounts.id', 'TQUOPAYDETA_IDPAY')
+            ->whereIn('TQUOPAYDETA_QUOCD', $quocds)
+            ->whereNull('branch_payment_accounts.deleted_at')
+            ->get()
+            ->unique('TDLVPAYDETA_IDPAY')
+            ->values()
+            ->toArray();
+    }
+
     public function dataDetail(
         $id,
         $slo = '',
@@ -1886,7 +2016,11 @@ class InvoiceController extends Controller
             // The incoming return picker is the one caller that wants the whole family,
             // so it keeps the normalisation.
             ->when(
-                isset($opt['osRcvOnly']) && $opt['osRcvOnly'] === true,
+                // A caller that names a split child (…/2) knows which piece it wants —
+                // the renewal picker does, so it must stay exact. Only a bare family
+                // number still asks for the whole family.
+                isset($opt['osRcvOnly']) && $opt['osRcvOnly'] === true
+                    && !preg_match('/\/\d+$/', (string) base64_decode($id)),
                 fn ($q) => $q->where(DB::raw("case
                     when (TDLVOR_ISSPLITSJ <> 1) OR (TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5)
                     then TDLVORDDETA_DLVCD
@@ -1917,6 +2051,13 @@ class InvoiceController extends Controller
             })->values();
 
             // total sudah di-return per item (hanya dokumen return/customer, abaikan soft-delete)
+            // Return rows carry the DO family number, the same key the picker
+            // subqueries use; a type 4/5 service DO keeps its full number.
+            $rcvDoc = (string) base64_decode($id);
+            $rcvKey = T_DLVORDHEAD::on($this->dedicatedConnection)
+                ->where('TDLVORD_DLVCD', $rcvDoc)
+                ->whereIn('TDLVORD_TYPE', [4, 5])
+                ->exists() ? $rcvDoc : explode('/', $rcvDoc)[0];
             $returnedPerItem = DB::connection($this->dedicatedConnection)
                 ->table('T_RCV_HEAD as rh')
                 ->join('T_RCV_DETAIL as rd', 'rd.id_header', '=', 'rh.id')
@@ -1924,7 +2065,7 @@ class InvoiceController extends Controller
                     $join->on('msp.MSUP_SUPCD', '=', 'rh.TRCV_SUPCD')
                         ->on('msp.MSUP_BRANCH', '=', 'rh.TRCV_BRANCH');
                 })
-                ->where('rh.TRCV_REFFNO', base64_decode($id))
+                ->where('rh.TRCV_REFFNO', $rcvKey)
                 ->whereNull('msp.MSUP_SUPCD')
                 ->whereNull('rh.deleted_at')
                 ->whereNull('rd.deleted_at')
@@ -1968,9 +2109,17 @@ class InvoiceController extends Controller
                     DB::raw('SUBSTRING_INDEX(TDLVPAYDETA_DLVCD, "/", 1) as TDLVPAYDETA_DLVCD')
                 )
                 ->join('branch_payment_accounts', 'branch_payment_accounts.id', 'TDLVPAYDETA_IDPAY')
-                ->where('TDLVPAYDETA_DLVCD', base64_decode($id))
+                // Baris pembayaran tersimpan dengan kunci DO dasar; dokumen
+                // split dicetak dengan nomor penuh (SP-25-0083/1).
+                ->where(DB::raw('SUBSTRING_INDEX(TDLVPAYDETA_DLVCD, "/", 1)'), explode('/', (string) base64_decode($id))[0])
                 ->get()
             : [];
+
+        if (isset($opt['isPayment']) && $opt['isPayment'] === true && count($payment) === 0) {
+            // Tidak ada rekening terpilih di invoice: pakai rekening quotation.
+            // Kalau quotation juga tidak punya, biarkan kosong.
+            $payment = collect($this->paymentAccountsFromQuotation((string) base64_decode($id)));
+        }
 
         $condition = !empty($condGroup) && isset($opt['isCond']) && $opt['isCond'] === true
             ? M_COND_GROUP::on($this->dedicatedConnection)->select(
@@ -2074,27 +2223,55 @@ class InvoiceController extends Controller
         // the base number, so a suffixed number can never match it. Try the number
         // exactly as given first (type 4/5 and JAT/SRV/…-1 style real numbers), then
         // fall back to the base number for a split document.
-        $headerQuery = fn (string $docNo) => T_DLVORDHEAD::on($this->dedicatedConnection)
+        $headerQuery = fn (string $docNo, bool $exact = false) => T_DLVORDHEAD::on($this->dedicatedConnection)
             ->select('TDLVORD_ISSUDT', 'MCUS_CUSNM', 'MCUS_ADDR1', 'TDLVORD_REMARK', 'MCUS_TELNO', 'TDLVORD_INVCD', 'TDLVORD_LINE', 'TDLVORD_REC_NO')
             ->leftJoin('M_CUS', function ($join) {
                 $join->on('TDLVORD_CUSCD', '=', 'MCUS_CUSCD')->on('TDLVORD_BRANCH', '=', 'MCUS_BRANCH');
             })
             ->with('condition')
-            ->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
+            ->when(
+                $exact,
+                fn ($q) => $q->where('TDLVORD_DLVCD', $docNo),
+                fn ($q) => $q->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
                     THEN TDLVORD_DLVCD
                     ELSE SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)
                 END"), $docNo)
+            )
             ->where('TDLVORD_BRANCH', Auth::user()->branch);
 
-        $RSHeader = $headerQuery($doc)->first();
+        // Nomor PERSIS dulu: SP-26-0796/4 harus memakai INVCD barisnya sendiri
+        // (041/XII/2026), bukan INVCD head pertama keluarga (040/IX/2026). CASE di
+        // bawah menormalkan KOLOM ke nomor dasar, jadi nomor berekor tidak pernah
+        // cocok di sana (t_ac1dab16).
+        $RSHeader = $headerQuery($doc, true)->first();
         $docNo = $doc;
-        $splitDocNo = null;
-        if (!$RSHeader && preg_match('#^(.*)/\d+$#', $doc, $m)) {
-            // Split kwitansi printed from a detail row: the header comes from the base
-            // document, the items from the split that was actually asked for.
-            $docNo = $m[1];
-            $splitDocNo = $doc;
-            $RSHeader = $headerQuery($docNo)->first();
+
+        if (!$RSHeader) {
+            // Nomor dasar (atau ekor yang sudah tidak ada): selesaikan per keluarga.
+            $base = preg_match('#^(.*)/\d+$#', $doc, $m) ? $m[1] : $doc;
+            $family = T_DLVORDHEAD::on($this->dedicatedConnection)
+                ->select('TDLVORD_DLVCD', 'TDLVORD_INVCD')
+                ->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
+                        THEN TDLVORD_DLVCD
+                        ELSE SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)
+                    END"), $base)
+                ->where('TDLVORD_BRANCH', Auth::user()->branch)
+                ->orderBy('TDLVORD_DLVCD')
+                ->get();
+
+            // >1 nomor invoice dalam satu keluarga (perpanjangan / DO susulan):
+            // nomor dasar ambigu, jadi tolak alih-alih diam-diam memilih head
+            // pertama lalu mencetak nomor invoice yang salah.
+            if ($family->pluck('TDLVORD_INVCD')->filter()->unique()->count() > 1) {
+                abort(409, 'Nomor ' . $base . ' punya lebih dari satu nomor invoice — cetak dengan nomor berekor (mis. ' . $base . '/1).');
+            }
+
+            if ($family->isEmpty()) {
+                abort(404, 'Kwitansi not found');
+            }
+
+            $docNo = $family->first()->TDLVORD_DLVCD;
+            $RSHeader = $headerQuery($docNo, true)->first();
         }
 
         if (!$RSHeader) {
@@ -2125,15 +2302,21 @@ class InvoiceController extends Controller
                 'TDLVORDDETA_DLVCD'
             )
             ->when(
-                $splitDocNo,
-                // A split was asked for: print only that split's items.
-                fn ($q) => $q->where('TDLVORDDETA_DLVCD', $splitDocNo),
-                // Base/unsplit number: keep the original CASE normalisation (type 4/5
-                // documents carry their real number verbatim, never stripped).
-                fn ($q) => $q->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
-                        THEN TDLVORDDETA_DLVCD
-                        ELSE SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)
-                    END"), $docNo)
+                !empty($RSHeader->TDLVORD_INVCD),
+                // Satu nomor invoice = satu dokumen. Split SJ (TDLVOR_ISSPLITSJ=1)
+                // memecah satu SJ menjadi N head yang SEMUA berbagi satu
+                // TDLVORD_INVCD, jadi kwitansi harus menotal semua head pemilik nomor
+                // itu (aturan sama dengan printInvoice). Baris /4 yang nomor
+                // invoice-nya sendiri tidak lagi ikut menarik item September.
+                fn ($q) => $q->whereIn('TDLVORDDETA_DLVCD', function ($sub) use ($RSHeader) {
+                    $sub->from('T_DLVORDHEAD')
+                        ->select('TDLVORD_DLVCD')
+                        ->where('TDLVORD_INVCD', $RSHeader->TDLVORD_INVCD)
+                        ->where('TDLVORD_BRANCH', Auth::user()->branch)
+                        ->whereIn('TDLVORD_TYPE', [1, 2, 3]);
+                }),
+                // Header tanpa nomor invoice: tetap pada dokumen yang diminta.
+                fn ($q) => $q->where('TDLVORDDETA_DLVCD', $docNo)
             )
             ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
             ->get();
@@ -2792,6 +2975,17 @@ class InvoiceController extends Controller
                 $this->fpdf->Line(3, 42, 205, 42);
                 $this->fpdf->Line(3, 43, 205, 43);
 
+                // Grid vertikal kolom (x sama dengan SetXY header/body).
+                // Halaman terakhir berhenti di garis bawah tabel (90); halaman lanjutan
+                // berhenti di baris terakhir yang mungkin terisi, lalu ditutup garis horizontal.
+                $gridBottom = $isLastPage ? 90 : 45 + $rowsPerPage * $rowStep;
+                foreach ([3, 15, 45, 100, 120, 145, 170, 205] as $gridX) {
+                    $this->fpdf->Line($gridX, 43, $gridX, $gridBottom);
+                }
+                if (!$isLastPage) {
+                    $this->fpdf->Line(3, $gridBottom, 205, $gridBottom);
+                }
+
                 // Isi Header
                 $this->fpdf->SetXY(3, 36.5);
                 $this->fpdf->Cell(29, 5, 'No', 0, 0, 'L');
@@ -3011,6 +3205,21 @@ class InvoiceController extends Controller
     public function printGensetHarian($doc)
     {
         $doc = base64_decode($doc);
+        // Split SJ: the SPA sends the row's DLVCD verbatim (…/1) while both queries
+        // below normalise the COLUMN to the base number, so a suffixed number matched
+        // zero rows, the AddPage loop never ran, and FPDF closed with one empty page.
+        // A split owns its own detail rows: match the number verbatim when it does,
+        // otherwise fall back to the base document it was split from.
+        $docBase = preg_match('#^(.*)/\d+$#', $doc, $m) ? $m[1] : $doc;
+        $isSplit = $docBase !== $doc && T_DLVORDDETA::on($this->dedicatedConnection)
+            ->where('TDLVORDDETA_DLVCD', $doc)
+            ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
+            ->exists();
+        if (!$isSplit) {
+            $doc = $docBase;
+        }
+        $headMatch = $isSplit ? 'TDLVORD_DLVCD' : "SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)";
+        $detMatch = $isSplit ? 'TDLVORDDETA_DLVCD' : "SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)";
         $currentDBName = DB::connection()->getDatabaseName();
         $RSHeader = T_DLVORDHEAD::on($this->dedicatedConnection)
             ->select(
@@ -3041,7 +3250,7 @@ class InvoiceController extends Controller
             ->leftJoin('T_SLODETA', 'TSLO_SLOCD', 'TSLODETA_SLOCD')
             ->leftJoin('T_QUOHEAD', 'TSLO_QUOCD', 'TQUO_QUOCD')
             ->leftJoin('T_DLVSJDETA', DB::raw("SUBSTRING_INDEX(TDLVSJDETA_DLVCD, '/', 1)"), DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"))
-            ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $doc)
+            ->where(DB::raw($headMatch), $doc)
             ->where('TDLVORD_BRANCH', Auth::user()->branch)
             ->with([
                 'condition' => function ($f) {
@@ -3101,7 +3310,7 @@ class InvoiceController extends Controller
                     ->on('TDLVORDDETA_ITMCD', '=', 'TSLODETA_ITMCD');
             })
             ->join(DB::raw("`{$currentDBName}`.users"), 'nick_name', 'T_SLODETA.created_by')
-            ->where(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), $doc)
+            ->where(DB::raw($detMatch), $doc)
             ->where('TDLVORDDETA_BRANCH', Auth::user()->branch)
             // ->where('MITM_ITMCAT', 'GENSET')
             ->groupBy(

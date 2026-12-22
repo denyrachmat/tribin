@@ -116,16 +116,33 @@ class ItemController extends Controller
 
         $getLatestItemCode = M_ITM::on($this->dedicatedConnection)->where('MITM_ITMTYPE', 3)->orderBy('created_at', 'desc')->first();
         $genItemCode = 'SRV-' . date('ym') . (empty($getLatestItemCode) ? '001' : sprintf('%03d', (int) substr($getLatestItemCode->MITM_ITMCD, -2) + 1));
+        $itemCode = empty($request->MITM_ITMCD) ? $genItemCode : $request->MITM_ITMCD;
+
+        // SoftDeletes hides trashed rows from updateOrCreate, so posting an
+        // existing (or previously deleted) code hit the unique index and
+        // answered 500. Name the code and the reason instead.
+        $existing = M_ITM::on($this->dedicatedConnection)->withTrashed()
+            ->where('MITM_ITMCD', $itemCode)
+            ->where('MITM_BRANCH', Auth::user()->branch)
+            ->first();
+
+        if ($existing) {
+            $msg = $existing->trashed()
+                ? "Item code $itemCode sudah pernah ada (dihapus " . substr((string) $existing->deleted_at, 0, 10) . ") di branch ini. Gunakan kode lain atau pulihkan item tersebut lewat menu Item terhapus."
+                : "Item code $itemCode sudah terdaftar di branch ini.";
+            return response()->json([[$msg]], 406);
+        }
+
         $hasil = M_ITM::on($this->dedicatedConnection)->updateOrCreate([
-            'MITM_ITMCD' => empty($request->MITM_ITMCD) ? $genItemCode : $request->MITM_ITMCD,
+            'MITM_ITMCD' => $itemCode,
         ], [
-            'MITM_ITMCD' => empty($request->MITM_ITMCD) ? $genItemCode : $request->MITM_ITMCD,
+            'MITM_ITMCD' => $itemCode,
             'MITM_ITMNM' => $request->MITM_ITMNM,
             'MITM_STKUOM' => $request->MITM_STKUOM,
             'MITM_ITMTYPE' => $request->MITM_ITMTYPE,
             'MITM_BRAND' => $request->MITM_BRAND,
-            'MITM_MODEL' => $request->MITM_MODEL,
-            'MITM_SPEC' => $request->MITM_SPEC,
+            'MITM_MODEL' => $request->MITM_MODEL ?: null,
+            'MITM_SPEC' => $request->MITM_SPEC ?: null,
             'MITM_ITMCAT' => $request->MITM_ITMCAT,
             'MITM_COACD' => $request->MITM_COACD,
             'MITM_BRANCH' => Auth::user()->branch
@@ -452,6 +469,19 @@ class ItemController extends Controller
 
     function update(Request $request)
     {
+        // Same required-field contract as simpan(): 406 with the validator bag,
+        // the shape the axios interceptor renders as a toast.
+        $validator = Validator::make($request->all(), [
+            'MITM_ITMNM' => 'required',
+            'MITM_STKUOM' => 'required',
+            'MITM_ITMTYPE' => 'required',
+            'MITM_ITMCAT' => 'required',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json($validator->errors(), 406);
+        }
+
         $affectedRow = M_ITM::on($this->dedicatedConnection)
             ->where('MITM_ITMCD', base64_decode($request->id))
             ->where('MITM_BRANCH', Auth::user()->branch)
@@ -460,8 +490,10 @@ class ItemController extends Controller
                 'MITM_STKUOM' => $request->MITM_STKUOM,
                 'MITM_ITMTYPE' => $request->MITM_ITMTYPE,
                 'MITM_BRAND' => $request->MITM_BRAND,
-                'MITM_MODEL' => $request->MITM_MODEL,
-                'MITM_SPEC' => $request->MITM_SPEC,
+                // Both columns are nullable: an empty Model/Spec is stored as
+                // NULL, not '-', so the UI shows an empty cell.
+                'MITM_MODEL' => $request->MITM_MODEL ?: null,
+                'MITM_SPEC' => $request->MITM_SPEC ?: null,
                 'MITM_ITMCAT' => $request->MITM_ITMCAT,
                 'MITM_COACD' => $request->MITM_COACD,
             ]);

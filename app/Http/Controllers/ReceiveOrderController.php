@@ -328,6 +328,39 @@ class ReceiveOrderController extends Controller
                 // again (-003-005). Only the repeated form unwinds to the base.
                 $baseSo = preg_replace('/(-\d{3})+$/', '', $request->TSLO_SLOCD);
 
+                // A renewal may only be issued once every delivery order of the
+                // base SO family is confirmed (has an OUT-SHP / OUT-TRF-SO-CONF
+                // ledger). Otherwise stock still in flight for the old SO gets
+                // re-billed by the new one.
+                $unconfirmedDo = DB::connection($this->dedicatedConnection)
+                    ->table('T_DLVORDDETA as d')
+                    ->join('T_DLVORDHEAD as h', 'h.TDLVORD_DLVCD', '=', 'd.TDLVORDDETA_DLVCD')
+                    ->whereNull('d.deleted_at')
+                    ->where(function ($q) use ($baseSo) {
+                        $q->where('d.TDLVORDDETA_SLOCD', $baseSo)
+                            ->orWhere('d.TDLVORDDETA_SLOCD', 'like', $baseSo . '-%');
+                    })
+                    ->whereIn('h.TDLVORD_TYPE', [1, 2, 3])
+                    ->where('h.TDLVORD_BRANCH', Auth::user()->branch)
+                    ->whereNotExists(function ($q) {
+                        $q->select(DB::raw(1))->from('C_ITRN as c')
+                            ->whereColumn('c.CITRN_BRANCH', 'h.TDLVORD_BRANCH')
+                            ->whereIn('c.CITRN_FORM', ['OUT-SHP', 'OUT-TRF-SO-CONF'])
+                            ->whereNull('c.deleted_at')
+                            ->whereColumn('c.CITRN_DOCNO', 'h.TDLVORD_DLVCD');
+                    })
+                    ->distinct()->pluck('h.TDLVORD_DLVCD')->all();
+                if (!empty($unconfirmedDo)) {
+                    $msg = 'SO ' . $baseSo . ' masih punya DO belum dikonfirmasi: '
+                        . implode(', ', $unconfirmedDo) . '. Konfirmasi DO tersebut sebelum Re-create.';
+                    // Shape read by tribinapp/src/boot/axios.js: the 422 branch
+                    // iterates e.response.data.message as the errors map
+                    // (errors[key].map(...)), so the map must live under `message`.
+                    return response()->json([
+                        'message' => ['TSLO_SLOCD' => [$msg]],
+                    ], 422);
+                }
+
                 // A renewal may only bill the customer of the SO it renews.
                 // Nothing compared the two before, so "Re-create" let an operator
                 // pick a different customer and re-bill another party's stock

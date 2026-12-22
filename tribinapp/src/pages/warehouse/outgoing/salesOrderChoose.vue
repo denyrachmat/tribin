@@ -38,6 +38,7 @@
                   emit-value
                   dense
                   map-options
+                  @update:model-value="getSOData()"
                 />
                 <q-input
                   borderless
@@ -45,7 +46,7 @@
                   v-model="filter"
                   placeholder="Search"
                   outlined
-                  @update:model-value="getOutgoingData()"
+                  @update:model-value="getSOData()"
                   debounce="1000"
                 >
                   <template v-slot:append>

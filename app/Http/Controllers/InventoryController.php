@@ -1238,9 +1238,22 @@ class InventoryController extends Controller
         $data = $data->get();
         if ($data->isEmpty()) {
             return response()->json(['msg' => 'Barcode not found'], 404);
-        } else {
-            return response()->json($data, 200);
         }
+
+        // t_eeac95ee - the rows above are per location, so a barcode can show a
+        // positive qty in one warehouse while the barcode as a whole is minus
+        // (WH1 -1, WH-SRV 0, WH-SRV-DONE +1). Owner's rule: the TOTAL across all
+        // locations for this id_reff decides. TOTAL <= 0 -> no scanner may use it.
+        $totalStock = (float) C_ITRN::on($this->dedicatedConnection)
+            ->where('id_reff', $bc)
+            ->sum('CITRN_ITMQT');
+
+        if ($totalStock <= 0) {
+            $n = rtrim(rtrim(number_format($totalStock, 4, '.', ''), '0'), '.');
+            return response()->json([["Barcode {$bc} has negative/zero stock ({$n})"]], 406);
+        }
+
+        return response()->json($data, 200);
     }
 
     function downloadStockTakeTemplate()

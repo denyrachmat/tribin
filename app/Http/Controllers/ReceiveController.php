@@ -425,6 +425,25 @@ class ReceiveController extends Controller
         ];
     }
 
+    /**
+     * True when a receipt number has already reached stock or the barcode
+     * registry, so saveAPI() must not replace its details.
+     */
+    private function receiptIsPosted($conn, $head): bool
+    {
+        if (!empty($head->TRCV_SUBMITTED_AT)) {
+            return true;
+        }
+
+        $detailIds = T_RCV_DETAIL::on($conn)->where('id_header', $head->id)->pluck('id');
+        if ($detailIds->isEmpty()) {
+            return false;
+        }
+
+        return C_ITRN::on($conn)->whereIn('id_reff', $detailIds)->exists()
+            || T_RCV_BC_DETAIL::on($conn)->whereIn('TRCVBC_DETID', $detailIds)->exists();
+    }
+
     function saveAPI(Request $request)
     {
         $validator = Validator::make($request->all(), [
@@ -443,27 +462,70 @@ class ReceiveController extends Controller
         ]);
 
         $monthOfRoma = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII'];
-
-        $LastLine = T_RCV_HEAD::on($this->dedicatedConnection)
-            ->whereMonth('created_at', '=', date('m'))
-            ->whereYear('created_at', '=', date('Y'))
-            ->where('TRCV_RCVCD', 'NOT LIKE', 'STK%')
-            ->orderBy('created_at', 'desc')
-            ->first();
-
+        $conn = $this->dedicatedConnection;
 
         if ($request->has('TRCV_RCVCD') && !empty($request->TRCV_RCVCD)) {
             $newDocumentCode = $request->TRCV_RCVCD;
-        } else {
-            if (!$LastLine) {
-                $newDocumentCode = '0001/JAT/RCV/' . $monthOfRoma[date('n') - 1] . '/' . date('Y');
-            } else {
-                $getLastLine = explode('/', $LastLine->TRCV_RCVCD)[0];
-                $newDocumentCode = substr('000' . ((int) $getLastLine + 1), -4) . '/JAT/RCV/' . $monthOfRoma[date('n') - 1] . '/' . date('Y');
+
+            // Reusing a number rewrites the head and replaces its details. Only
+            // a draft that posted nothing may be rewritten; a receipt whose
+            // stock or barcodes already exist is closed, so refuse instead of
+            // stacking details on it (t_50933627: 0001/JAT/RCV/XII/2026 held 30
+            // details, 28 soft-deleted, and 447 qty of C_ITRN).
+            $existing = T_RCV_HEAD::on($conn)
+                ->where('TRCV_RCVCD', $newDocumentCode)
+                ->where('TRCV_BRANCH', Auth::user()->branch)
+                ->first();
+
+            if ($existing && $this->receiptIsPosted($conn, $existing)) {
+                return response()->json([
+                    'TRCV_RCVCD' => ['Nomor dokumen ' . $newDocumentCode . ' sudah dipakai dan sudah masuk stok. Buat dokumen baru.'],
+                ], 406);
             }
+        } else {
+            // Counter over real receipt numbers only. ADJ-* and STK* heads live
+            // in T_RCV_HEAD too (StockAdjustmentTraits) and their non-numeric
+            // prefix cast to 0, restarting the series at 0001 after the first
+            // adjustment of the month (t_50933627: ADJ-20261213-1510).
+            $last = T_RCV_HEAD::on($conn)
+                ->withTrashed()
+                ->whereYear('created_at', '=', date('Y'))
+                ->whereMonth('created_at', '=', date('m'))
+                ->whereRaw("TRCV_RCVCD REGEXP '^[0-9]{4}/'")
+                ->selectRaw("MAX(CAST(SUBSTRING_INDEX(TRCV_RCVCD, '/', 1) AS UNSIGNED)) AS last_seq")
+                ->first();
+            $lastSeq = (int) ($last->last_seq ?? 0);
+
+            // Skip any code already on file (a soft-deleted head still owns its
+            // number) so a save never revives an old head's history.
+            $seq = $lastSeq;
+            do {
+                $seq++;
+                $newDocumentCode = substr('000' . $seq, -4) . '/JAT/RCV/'
+                    . $monthOfRoma[date('n') - 1] . '/' . date('Y');
+            } while ($seq < $lastSeq + 1000 && T_RCV_HEAD::on($conn)->withTrashed()
+                ->where('TRCV_RCVCD', $newDocumentCode)->exists());
         }
 
-        $head = T_RCV_HEAD::on($this->dedicatedConnection)->updateOrCreate([
+        // The renewal picker sends the split child it was picked from (SP-25-0610/2)
+        // so dataDetail lists only that rented unit, but every reader of the return
+        // key - dataDetail's returnedPerItem, the picker's r.rf join, and
+        // markReturnedLines - matches the family (SP-25-0610). Store the family so
+        // the return is counted; a PO receipt and a type 4/5 document keep their code.
+        $reffno = $request->TRCV_REFFNO;
+        if ($this->isReturnDocument($conn, (object) [
+                'TRCV_SUPCD' => $request->TRCV_SUPCD,
+                'TRCV_BRANCH' => Auth::user()->branch,
+                'TRCV_REFFNO' => $reffno,
+            ])
+            && !DB::connection($conn)->table('T_DLVORDHEAD')
+                ->where('TDLVORD_DLVCD', $reffno)
+                ->whereIn('TDLVORD_TYPE', [4, 5])
+                ->exists()) {
+            $reffno = explode('/', $reffno)[0];
+        }
+
+        $head = T_RCV_HEAD::on($conn)->updateOrCreate([
             'TRCV_RCVCD' => $newDocumentCode,
             'TRCV_BRANCH' => Auth::user()->branch,
         ], [
@@ -473,13 +535,13 @@ class ReceiveController extends Controller
             'TRCV_ISSUDT' => $request->TRCV_ISSUDT,
             'created_by' => Auth::user()->nick_name,
             'TRCV_DOCNO' => $request->TRCV_DOCNO,
-            'TRCV_REFFNO' => $request->TRCV_REFFNO,
+            'TRCV_REFFNO' => $reffno,
             'TRCV_REMARK' => $request->TRCV_REMARK,
         ]);
 
-        T_RCV_DETAIL::on($this->dedicatedConnection)->where('id_header', $head->id)->delete();
+        T_RCV_DETAIL::on($conn)->where('id_header', $head->id)->delete();
         foreach ($request->det as $key => $valueDet) {
-            T_RCV_DETAIL::on($this->dedicatedConnection)->create([
+            T_RCV_DETAIL::on($conn)->create([
                 'id_header' => $head->id,
                 'branch' => Auth::user()->branch,
                 'created_by' => Auth::user()->nick_name,
@@ -983,6 +1045,22 @@ class ReceiveController extends Controller
                 'TRCV_SUBMITTED_AT' => date('Y-m-d H:i:s'),
                 'TRCV_SUBMITTED_BY' => Auth::user()->nick_name,
             ]);
+
+            // This path posts stock through the barcode confirm instead of
+            // submit(), so it must also write returned_at - otherwise the
+            // returned delivery line stays locked in Outgoing Confirmation
+            // (carriedQty still sees it as shipped).
+            $head = T_RCV_HEAD::on($this->dedicatedConnection)
+                ->where('TRCV_RCVCD', $request->TRCV_RCVCD)
+                ->where('TRCV_BRANCH', Auth::user()->branch)
+                ->first();
+
+            if ($head) {
+                $codes = array_map(function ($f) {
+                    return $f['item_code'] ?? null;
+                }, $cekConfirmed);
+                $this->markReturnedLines($this->dedicatedConnection, $head, $codes);
+            }
         }
 
         return ['MSG' => 'Submitted successfully'];

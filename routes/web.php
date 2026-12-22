@@ -322,6 +322,8 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('unconfirmed-form', [DeliveryController::class, 'formUnconfirmed']);
             Route::post('unconfirmed', [DeliveryController::class, 'unconfirmed']);
             Route::get('getDetailUnconfirm/{dlvid}', [DeliveryController::class, 'getDetailUnconfirm']);
+            // t_0b7f7dc4 -- pending child DOs of one family, for the "which DO?" picker.
+            Route::get('unconfirmed-docs/{dlvid}', [DeliveryController::class, 'unconfirmedDocs'])->where('dlvid', '.*');
             Route::post('confirm', [DeliveryController::class, 'confirmOutgoing']);
             Route::get('outstanding-warehouse', [DeliveryController::class, 'outstandingWarehouse']);
             Route::post('outstanding-warehouse-api', [DeliveryController::class, 'outstandingWarehouseAPI']);
@@ -330,7 +332,9 @@ Route::group(['middleware' => 'cors'], function () {
             Route::put('items-actual/{id}', [DeliveryController::class, 'updateDODetailActual']);
             Route::post('', [DeliveryController::class, 'save']);
             Route::post('searchAPI', [DeliveryController::class, 'searchAPI']);
-            Route::get('getDetailAPI/{id}', [DeliveryController::class, 'getDetailAPI']);
+            // The document number itself carries a suffix separator ('SP-26-0897/7'), so this
+            // segment must swallow slashes -- {id} alone stops at the first '/' and 404s.
+            Route::get('getDetailAPI/{id}', [DeliveryController::class, 'getDetailAPI'])->where('id', '.*');
             Route::get('', [DeliveryController::class, 'search']);
             Route::put('{id}', [DeliveryController::class, 'update']);
             Route::get('document/{id}', [DeliveryController::class, 'loadByDocument']);

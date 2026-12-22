@@ -208,6 +208,7 @@ const $q = useQuasar();
 const props = defineProps({
   idHead: String,
   dataHeader: Array,
+  exactDoc: Boolean,
 });
 
 const rows = ref([]);
@@ -224,18 +225,21 @@ onMounted(async () => {
 const getDetailData = async () => {
   loadingData.value = true;
   await api_web
-    .get(`delivery/getDetailUnconfirm/${btoa(props.idHead)}`)
+    .get(
+      `delivery/getDetailUnconfirm/${btoa(props.idHead)}` +
+        (props.exactDoc ? "?exact=1" : "")
+    )
     .then((response) => {
       loadingData.value = false;
       rows.value = response.data.map((row) => {
         if (row.DEFAULT_ITMCD_ACT) {
-          // t_2a1d7ec7 -- unambiguous parent code: pre-fill and lock so the user
-          // cannot bill a different unit. Locked rows skip the notFillItm guard
-          // by construction (they are already filled).
+          // Unambiguous parent code: always pre-fill it. Only lock the select
+          // while the parent stock has not come back yet - once it returned,
+          // the code stays offered but the user may pick another.
           return {
             ...row,
             TDLVORDDETA_ITMCD_ACT: row.DEFAULT_ITMCD_ACT,
-            LOCKED_ITMCD_ACT: true,
+            LOCKED_ITMCD_ACT: !!row.LOCKED_ITMCD_ACT,
           };
         }
         return row;

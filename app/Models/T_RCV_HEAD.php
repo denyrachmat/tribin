@@ -23,6 +23,7 @@ class T_RCV_HEAD extends Model
         // silently dropped them - the header was saved with TRCV_STK_STATUS NULL
         // (orphan ids 550/551 on staging) while the log insert then 500'd.
         'TRCV_STK_STATUS', 'TRCV_STK_APPROVAL_NOTE', 'TRCV_STK_POSTED_AT',
+        'TRCV_REMARK',
     ];
 
     public function det() {

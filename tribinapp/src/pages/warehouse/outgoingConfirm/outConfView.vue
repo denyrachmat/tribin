@@ -92,6 +92,7 @@ import { onMounted, ref } from "vue";
 import { api, api_web } from "boot/axios";
 import { useQuasar } from "quasar";
 import onCheckItem from "./onCheckItem.vue";
+import doPick from "./doPick.vue";
 
 const $q = useQuasar()
 
@@ -143,17 +144,48 @@ const getUnconfirmData = async () => {
     });
 }
 
-const onConfirm = (val) => {
-  console.log(val)
+// t_0b7f7dc4 -- one base number can hold several unconfirmed child DOs
+// (SP-26-0897/7 and /8). Ask which one first; a single DO opens straight away.
+const openCheckItem = (idHead, dataHeader, exactDoc) => {
   $q.dialog({
     component: onCheckItem,
     componentProps: {
-      idHead: val.TDLVORD_DLVCD,
-      dataHeader: val,
+      idHead,
+      dataHeader,
+      exactDoc,
     },
     // persistent: true,
-  }).onOk(async (val) => {
+  }).onOk(async () => {
     getUnconfirmData()
+  });
+}
+
+const onConfirm = async (val) => {
+  const base = val.TDLVORD_DLVCD;
+  let docs = [];
+  await api_web
+    .get(`delivery/unconfirmed-docs/${btoa(base)}`)
+    .then((response) => {
+      docs = response.data.data || [];
+    })
+    .catch(() => {
+      docs = [];
+    });
+
+  if (docs.length <= 1) {
+    openCheckItem(base, val, false);
+    return;
+  }
+
+  $q.dialog({
+    component: doPick,
+    componentProps: {
+      rows: docs,
+      docNo: base,
+    },
+  }).onOk((picked) => {
+    // always exact: the picked number is a full child DO (SP-26-0897/8)
+    openCheckItem(picked, { ...val, TDLVORD_DLVCD: picked }, true);
   });
 }
 </script>

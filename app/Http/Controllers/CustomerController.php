@@ -194,14 +194,14 @@ class CustomerController extends Controller
 
         if ($request->has('term') && !empty($request->term)) {
             $this->saveGencode(new Request([
-                'data' => [
+                'data' => [[
                     'MGECD_CODE' => 'TERM_LIST_SELECTED',
                     'MGECD_VALUE' => $request->term,
                     'MGECD_DESC' => $NEW_MCUS_CUSCD,
                     'MGECD_ACTIVE' => 1,
-                    'MGECD_CG' => $this->dedicatedConnection,
+                    'MGECD_CG' => Crypt::encryptString($this->dedicatedConnection),
                     'MGECD_BRANCH' => Auth::user()->branch,
-                ]
+                ]]
             ]));
         }
 

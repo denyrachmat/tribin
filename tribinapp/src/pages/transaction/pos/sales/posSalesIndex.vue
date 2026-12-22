@@ -733,10 +733,14 @@ const onScanBarcode = async (value, wh = "WH1") => {
       });
   } catch (error) {
     console.error("Error scanning barcode:", error);
-    $q.notify({
-      color: "negative",
-      message: `Error scanning barcode: ${error.message}`,
-    });
+    // 406 = barcode total stock <= 0 (findStockByBarcode guard). The axios
+    // interceptor already showed the reason; do not add the row.
+    if (error?.response?.status !== 406) {
+      $q.notify({
+        color: "negative",
+        message: `Error scanning barcode: ${error.message}`,
+      });
+    }
     BC.value = "";
     barcodeRef.value?.focus();
   } finally {

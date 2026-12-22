@@ -20,7 +20,7 @@
               dense
               v-model="itemData.MITM_ITMCD"
               filled
-              :readonly="props.isAutoCD"
+              :readonly="props.isAutoCD || !!props.dataForUpdate"
               v-if="checkIsNeeded('MITM_ITMCD')"
             />
           </div>
@@ -258,7 +258,13 @@ const onSubmitData = () => {
     cancel: true,
     persistent: true,
   }).onOk(async () => {
-    await api_web.post("item", itemData.value).then((val) => {
+    // Editing an existing item must hit update(), not simpan() — simpan() now
+    // rejects an existing code with 406 "sudah terdaftar".
+    const request = props.dataForUpdate
+      ? api_web.put(`item/${btoa(itemData.value.MITM_ITMCD)}`, itemData.value)
+      : api_web.post("item", itemData.value);
+
+    await request.then((val) => {
       onDialogOK(val.data.data);
     });
   });

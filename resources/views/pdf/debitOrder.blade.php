@@ -20,6 +20,14 @@
         table.items th, table.items td { border: 0.6px solid #000; padding: 2px 3px; }
         table.items th { font-weight: bold; text-align: center; }
         .r { text-align: right; }
+        table.signs { width: 100%; border-collapse: collapse; margin-top: 14px; }
+        table.signs td { border: 0; vertical-align: bottom; }
+        .sign-cell { width: 40%; text-align: center; }
+        .sign-gap { width: 20%; }
+        .sign-space { height: 60px; }
+        .sign-line { border-top: 0.6px solid #000; padding-top: 2px; white-space: pre; }
+
+        .sign-role { font-size: 8px; }
         .c { text-align: center; }
     </style>
 </head>
@@ -59,6 +67,10 @@
             <td class="lbl">Printed</td>
             <td>: {{ $printedAt }}</td>
         </tr>
+        <tr>
+            <td class="lbl">Remark</td>
+            <td colspan="4">: {{ ($header->TRCV_REMARK ?? '') ?: '-' }}</td>
+        </tr>
     </table>
 
     <table class="items">
@@ -87,12 +99,48 @@
                     <td class="r">{{ number_format((float) $row->quantity * (float) $row->unit_price, 2, '.', ',') }}</td>
                 </tr>
             @endforeach
+            @php
+                $totalQty = 0;
+                $totalAmount = 0;
+                foreach ($items as $row) {
+                    $totalQty += (float) $row->quantity;
+                    $totalAmount += (float) $row->quantity * (float) $row->unit_price;
+                }
+            @endphp
+            <tr>
+                <td colspan="3" class="r"><b>TOTAL</b></td>
+                <td></td>
+                <td class="r"><b>{{ rtrim(rtrim(number_format($totalQty, 2, '.', ','), '0'), '.') }}</b></td>
+                <td></td>
+                <td></td>
+                <td class="r"><b>{{ number_format($totalAmount, 2, '.', ',') }}</b></td>
+            </tr>
             @for ($f = 0; $f < $fillerRows; $f++)
                 <tr>
                     <td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
                 </tr>
             @endfor
         </tbody>
+    </table>
+
+    {{-- Two wet-signature blocks. Names come from the Receipt Approval block
+         in Company > Company Profile; the empty space above the line is where
+         the physical signature goes. A name that is not configured leaves the
+         parentheses blank - no placeholder text. --}}
+    <table class="signs plain">
+        <tr>
+            <td class="sign-cell">
+                <div class="sign-space"></div>
+                <div class="sign-line">( {{ $signPembuat ?: str_repeat(' ', 24) }} )</div>
+                <div class="sign-role">Pembuat</div>
+            </td>
+            <td class="sign-gap"></td>
+            <td class="sign-cell">
+                <div class="sign-space"></div>
+                <div class="sign-line">( {{ $signPenerima ?: str_repeat(' ', 24) }} )</div>
+                <div class="sign-role">Diketahui{{ ($signRemarks ?? '') ? ' - ' . $signRemarks : '' }}</div>
+            </td>
+        </tr>
     </table>
 </body>
 </html>

@@ -279,6 +279,16 @@ class transferRequestController extends Controller
             ], 406);
         }
 
+        // t_eeac95ee - findStockByBarcode now refuses a barcode whose total stock
+        // across every location is <= 0 (406, body = [[message]]). Without this
+        // the rows would be read as a stock row and report a wrong item mismatch.
+        if ($barcodeCheck->status() == 406) {
+            return response()->json([
+                'status' => false,
+                'error' => $barcodeData[0][0] ?? ('Barcode ' . $request->barcode . ' has negative/zero stock !!'),
+            ], 406);
+        }
+
         if ($barcodeData[0]['CITRN_ITMCD'] != $request->item) {
             return response()->json([
                 'status' => false,

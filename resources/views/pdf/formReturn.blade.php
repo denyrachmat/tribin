@@ -96,6 +96,22 @@
                     <td class="r">{{ number_format((float) $row->TDLVORDDETA_ITMQT * (float) $row->TDLVORDDETA_PRC, 2, '.', ',') }}</td>
                 </tr>
             @endforeach
+            @php
+                $totalQty = 0;
+                $totalAmount = 0;
+                foreach ($items as $row) {
+                    $totalQty += (float) $row->TDLVORDDETA_ITMQT;
+                    $totalAmount += (float) $row->TDLVORDDETA_ITMQT * (float) $row->TDLVORDDETA_PRC;
+                }
+            @endphp
+            <tr>
+                <td colspan="3" class="r"><b>TOTAL</b></td>
+                <td class="r"><b>{{ rtrim(rtrim(number_format($totalQty, 2, '.', ','), '0'), '.') }}</b></td>
+                <td></td>
+                <td></td>
+                <td></td>
+                <td class="r"><b>{{ number_format($totalAmount, 2, '.', ',') }}</b></td>
+            </tr>
             @for ($f = 0; $f < $fillerRows; $f++)
                 <tr>
                     <td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>

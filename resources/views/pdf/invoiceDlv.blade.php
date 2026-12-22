@@ -257,8 +257,16 @@
                                     <td class="tg-0lax">Rp {{number_format($value['TDLVORDDETA_ITMQT'] * $value['totPRCSLO'], 0, ".", ",") }}</td>
                                 </tr>
                             @else
+                                {{-- Baris SERVICE-INTERNAL / POS memang tidak punya dataSLO;
+                                     tetap cetak 7 kolom dari data DO supaya tabel tidak meleset. --}}
                                 <tr>
-                                    <td class="tg-0lax" colspan=6>Data Not Found</td>
+                                    <td class="tg-0lax">{{ $value['MITM_BRAND'] ?? '' }}</td>
+                                    <td class="tg-0lax">{{ $value['MITM_ITMNM'] ?? '' }} <br> {{ $value['MITM_MODEL'] ?? '' }}</td>
+                                    <td class="tg-0lax">-</td>
+                                    <td class="tg-0lax">-</td>
+                                    <td class="tg-0lax">{{ $value['TDLVORDDETA_ITMQT'] }}</td>
+                                    <td class="tg-0lax">Rp {{number_format($value['TDLVORDDETA_PRC'], 0, ".", ",") }}</td>
+                                    <td class="tg-0lax">Rp {{number_format($value['totPRCSLO'], 0, ".", ",") }}</td>
                                 </tr>
                             @endif
                         @endforeach
@@ -328,26 +336,15 @@
                     </tr>
                 </thead>
                 <tbody>
-                    @if(count($payment) === 0)
+                    {{-- Hanya rekening yang benar-benar dipilih untuk DO ini.
+                         Tanpa pilihan: kosong, jangan mengarang nomor rekening. --}}
+                    @foreach((array) $payment as $key => $valuePayment)
                         <tr>
-                            <td class="tg-0lax"><b>MANDIRI</b></td>
-                            <td class="tg-0lax"><b>PT. JAT POWERINDO</b></td>
-                            <td class="tg-0lax"><b>113-0008-5858-99</b></td>
+                            <td class="tg-0lax">{{$valuePayment['bank_name'] ?? ''}}</td>
+                            <td class="tg-0lax">{{$valuePayment['bank_account_name'] ?? ''}}</td>
+                            <td class="tg-0lax">{{$valuePayment['bank_account_number'] ?? ''}}</td>
                         </tr>
-                        <tr>
-                            <td class="tg-0lax"><b>MAYBANK INDONESIA</b></td>
-                            <td class="tg-0lax"><b>PT. JAT POWERINDO</b></td>
-                            <td class="tg-0lax"><b>2760-8888-58</b></td>
-                        </tr>
-                    @else
-                        @foreach($payment as $key => $valuePayment)
-                            <tr>
-                                <td class="tg-0lax">{{$valuePayment['bank_name']}}</td>
-                                <td class="tg-0lax">{{$valuePayment['bank_account_name']}}</td>
-                                <td class="tg-0lax">{{$valuePayment['bank_account_number']}}</td>
-                            </tr>
-                        @endforeach
-                    @endif
+                    @endforeach
                 </tbody>
             </table>
         </div>

@@ -125,7 +125,7 @@
                 v-model="MCUS_CUSNM"
                 use-input
                 input-debounce="500"
-                :options="listCustomers"
+                :options="listSuppliers"
                 @filter="
                   (val, update, abort) => filterFn(val, update, abort, 'supp')
                 "

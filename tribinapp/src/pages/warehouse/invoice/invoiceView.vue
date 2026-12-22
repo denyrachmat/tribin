@@ -176,13 +176,14 @@
                   v-if="allow('updateSJ')"
                   flat
                   :color="props.loading ? 'grey' : 'red'"
-                  icon="delete"
+                  icon="delete_outline"
+                  round
                   dense
                   @click="onCancelInvoice(props.row.TDLVORD_DLVCD)"
                   :disable="props.loading"
                   :loading="props.loading"
                 >
-                  <q-tooltip>Print Surat Jalan</q-tooltip>
+                  <q-tooltip>Cancel Transaction</q-tooltip>
                 </q-btn>
               </q-td>
             </q-tr>
@@ -203,6 +204,8 @@ import { api, api_web } from "boot/axios";
 import { useQuasar } from "quasar";
 
 import updateSJ from "./updateSJ.vue";
+import periodPick from "./periodPick.vue";
+import cancelPick from "./cancelPick.vue";
 
 const $q = useQuasar();
 const route = useRoute();
@@ -323,6 +326,9 @@ const condButton = (btn, data) => {
   }
 
   if (btn === "sj") {
+    // Return PO (type 3) never gets a T_DLVSJDETA row (it comes from Outgoing
+    // Return, not from a customer delivery), but the driver still needs the SJ.
+    if (data.TDLVORD_TYPE === 3) return false;
     return data.TDLVORD_TYPE !== 4 && data.TDLVORD_TYPE !== 5 && data.dlvsj.length === 0;
   }
 };
@@ -371,24 +377,19 @@ const pickPeriod = (row, cb) => {
     return;
   }
 
-  const label = (p) =>
-    `${p.slocd || p.dlvcd}` +
-    (p.period_fr
-      ? ` (${String(p.period_fr).slice(0, 10)} - ${String(p.period_to).slice(0, 10)})`
-      : "") +
-    ` · ${p.invcd || p.dlvcd}` +
-    (p.n_dlvcd > 1 ? ` · ${p.n_dlvcd} SJ` : "");
+  // Split SJ: semua anak berbagi SATU nomor invoice, dan backend sudah mencetak
+  // baris semua anak sekaligus. Menanyakan periode di sini hanya menghasilkan
+  // N kali cetak dengan nomor invoice sama (dulu: invoice ikut ter-split).
+  // Dialog hanya relevan bila nomor invoice-nya memang berbeda (perpanjangan).
+  const invcds = [...new Set(periods.map((p) => p.invcd).filter(Boolean))];
+  if (invcds.length === 1) {
+    cb(periods[0]);
+    return;
+  }
 
   $q.dialog({
-    title: "Choose Period",
-    message: "This document has more than one rental period. Which one to print?",
-    options: {
-      type: "radio",
-      model: 0,
-      items: periods.map((p, i) => ({ label: label(p), value: i })),
-    },
-    cancel: true,
-    persistent: true,
+    component: periodPick,
+    componentProps: { periods },
   }).onOk((i) => cb(periods[i]));
 };
 
@@ -398,19 +399,16 @@ const printInvoice = async (val) => {
 
 const printInvoiceDoc = async (row, doc) => {
   loading.value = true;
-  const pdfWindow = window.open("about:blank");
   await api_web
     .post("invoices/printInvoice", { ...row, TDLVORD_DLVCD: doc })
     .then((response) => {
       loading.value = false;
-      // ponytail: window.open after await loses the click gesture -> popup blocked
-      // -> null.document throws -> blank page. Open first, navigate after.
-      const raw = atob(response.data);
-      const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-      const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
-      if (pdfWindow) pdfWindow.location.href = url;
-      else $q.notify({ type: "negative", message: "Popup diblokir. Izinkan popup lalu cetak ulang." });
+      let pdfWindow = window.open("");
+      pdfWindow.document.write(
+        "<iframe width='100%' height='100%' src='data:application/pdf;base64, " +
+          encodeURI(response.data) +
+          "'></iframe>"
+      );
     })
     .catch((e) => {
       loading.value = false;
@@ -423,19 +421,16 @@ const printKwitansi = async (row) => {
 
 const printKwitansiDoc = async (val) => {
   loading.value = true;
-  const pdfWindow = window.open("about:blank");
   await api_web
     .get(`invoices/printKwitansi/${btoa(val)}`)
     .then((response) => {
       loading.value = false;
-      // ponytail: window.open after await loses the click gesture -> popup blocked
-      // -> null.document throws -> blank page. Open first, navigate after.
-      const raw = atob(response.data);
-      const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-      const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
-      if (pdfWindow) pdfWindow.location.href = url;
-      else $q.notify({ type: "negative", message: "Popup diblokir. Izinkan popup lalu cetak ulang." });
+      let pdfWindow = window.open("");
+      pdfWindow.document.write(
+        "<iframe width='100%' height='100%' src='data:application/pdf;base64, " +
+          encodeURI(response.data) +
+          "'></iframe>"
+      );
     })
     .catch((e) => {
       loading.value = false;
@@ -444,19 +439,16 @@ const printKwitansiDoc = async (val) => {
 
 const printSJ = async (doc) => {
   loading.value = true;
-  const pdfWindow = window.open("about:blank");
   await api_web
     .get(`invoices/printSJ/${btoa(doc)}`)
     .then((response) => {
       loading.value = false;
-      // ponytail: window.open after await loses the click gesture -> popup blocked
-      // -> null.document throws -> blank page. Open first, navigate after.
-      const raw = atob(response.data);
-      const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-      const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
-      if (pdfWindow) pdfWindow.location.href = url;
-      else $q.notify({ type: "negative", message: "Popup diblokir. Izinkan popup lalu cetak ulang." });
+      let pdfWindow = window.open("");
+      pdfWindow.document.write(
+        "<iframe width='100%' height='100%' src='data:application/pdf;base64, " +
+          encodeURI(response.data) +
+          "'></iframe>"
+      );
     })
     .catch((e) => {
       loading.value = false;
@@ -498,43 +490,64 @@ const updateSuratJalan = (val) => {
 
 const printDailyGenset = async (val) => {
   loading.value = true;
-  const pdfWindow = window.open("about:blank");
   await api_web
     .get(`invoices/printGensetHarian/${btoa(val)}`)
     .then((response) => {
       loading.value = false;
-      // ponytail: window.open after await loses the click gesture -> popup blocked
-      // -> null.document throws -> blank page. Open first, navigate after.
-      const raw = atob(response.data);
-      const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-      const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
-      if (pdfWindow) pdfWindow.location.href = url;
-      else $q.notify({ type: "negative", message: "Popup diblokir. Izinkan popup lalu cetak ulang." });
+      let pdfWindow = window.open("");
+      pdfWindow.document.write(
+        "<iframe width='100%' height='100%' src='data:application/pdf;base64, " +
+          encodeURI(response.data) +
+          "'></iframe>"
+      );
     })
     .catch((e) => {
       loading.value = false;
     });
 };
 
-const onCancelInvoice = (val) => {
-  $q.dialog({
-    title: "Confirmation",
-    message: `Are you sure want to cancel this invoice ?`,
-    cancel: true,
-    persistent: true,
-  }).onOk(async () => {
-    // Call your API to cancel the invoice here
-    loading.value = true;
-    api_web.delete(`invoices/${btoa(val)}`).then((response) => {
-      loading.value = false;
-      $q.notify({
-        type: "positive",
-        message: "Invoice cancelled successfully",
-      });
-      getConfirmedData(pagination.value);
-      loading.value = false;
+const onCancelInvoice = async (val) => {
+  // Ask which SO/SJ of the family goes, never "cancel the whole family":
+  // one click used to clear REC_NO and every serial number of every sibling.
+  loading.value = true;
+  let rows = [];
+  try {
+    rows = (await api_web.get(`invoices/cancel-docs/${btoa(val)}`)).data.data || [];
+  } finally {
+    loading.value = false;
+  }
+
+  const cancellable = rows.filter((r) => r.can_cancel);
+  if (cancellable.length === 0) {
+    $q.notify({
+      color: "negative",
+      message: `${val} belum dikonfirmasi — tidak ada yang bisa dibatalkan.`,
     });
+    return;
+  }
+
+  const docs = await new Promise((resolve) => {
+    $q.dialog({
+      component: cancelPick,
+      componentProps: { rows, docNo: val },
+    })
+      .onOk((v) => resolve(v))
+      .onCancel(() => resolve(null))
+      .onDismiss(() => resolve(null));
   });
+
+  if (!docs || docs.length === 0) return;
+
+  loading.value = true;
+  try {
+    await api_web.delete(`invoices/${btoa(val)}`, { data: { docs } });
+    $q.notify({
+      type: "positive",
+      message: `Konfirmasi dibatalkan: ${docs.join(", ")} — kembali ke Outgoing Confirmation`,
+    });
+  } finally {
+    loading.value = false;
+    getConfirmedData(pagination.value);
+  }
 };
 </script>

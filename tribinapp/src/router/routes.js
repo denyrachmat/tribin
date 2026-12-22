@@ -20,6 +20,7 @@ const routes = [
       { path: 'dashboard', component: () => import('pages/dashboards/dashboardView.vue') },
       { path: 'po', component: () => import('pages/transaction/purchasing/poView.vue') },
       { path: 'poReport', component: () => import('pages/transaction/purchasing/poReportView.vue') },
+      { path: 'formReturn', component: () => import('pages/transaction/purchasing/formReturnView.vue') },
       { path: 'outgoing', component: () => import('pages/warehouse/outgoing/outgoingView.vue') },
       { path: 'outgoingConfirm', component: () => import('pages/warehouse/outgoingConfirm/outConfView.vue') },
       { path: 'invoice', component: () => import('pages/warehouse/invoice/invoiceView.vue') },

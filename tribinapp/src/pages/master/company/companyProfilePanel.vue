@@ -275,8 +275,13 @@ const signTone = (quo) => {
   return "tone-user";
 };
 
+const approvalLabels = {
+  return_supp_form: "Return Supp. Form",
+};
+
 const safeCapitalize = (str) =>
-  str ? str.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()) : "";
+  approvalLabels[str] ||
+  (str ? str.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()) : "");
 
 const onClickSave = () => {
   $q.dialog({

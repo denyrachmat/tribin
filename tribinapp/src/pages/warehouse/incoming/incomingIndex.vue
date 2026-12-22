@@ -130,28 +130,28 @@
                 </q-btn>
                 <!-- <q-btn
                   flat
-                  :color="props.row.bc.length == 0 ? 'grey' : 'indigo'"
+                  :color="bcLen(props.row) == 0 ? 'grey' : 'indigo'"
                   icon="print"
                   @click="onPrintBarcode(props.row.bc)"
                   dense
-                  :disable="props.row.bc.length == 0"
+                  :disable="bcLen(props.row) == 0"
                 >
                   <q-tooltip>{{
-                    props.row.bc.length == 0
+                    bcLen(props.row) == 0
                       ? "No Barcode has been created, please confirm first!"
                       : "Barcode Print"
                   }}</q-tooltip>
                 </q-btn> -->
                 <q-btn
                   flat
-                  :color="props.row.bc.length == 0 || props.row.RCV_STATE == 1 ? 'grey' : 'indigo'"
+                  :color="bcLen(props.row) == 0 || props.row.RCV_STATE == 1 ? 'grey' : 'indigo'"
                   icon="print"
                   @click="onPrintSJAmbil(props.row.TRCV_REFFNO)"
                   dense
-                  :disable="props.row.bc.length == 0 || props.row.RCV_STATE == 1"
+                  :disable="bcLen(props.row) == 0 || props.row.RCV_STATE == 1"
                 >
                   <q-tooltip>{{
-                    props.row.bc.length == 0
+                    bcLen(props.row) == 0
                       ? "Cannot print, please confirm first!"
                       : "Print Surat jalan ambil"
                   }}</q-tooltip>
@@ -167,14 +167,14 @@
                 </q-btn>
                 <q-btn
                   flat
-                  :color="props.row.bc.length == 0 ? 'grey' : 'green'"
+                  :color="bcLen(props.row) == 0 ? 'grey' : 'green'"
                   icon="print"
                   @click="onPrintBarcode(props.row.bc)"
                   dense
-                  :disable="props.row.bc.length == 0"
+                  :disable="bcLen(props.row) == 0"
                 >
                   <q-tooltip>{{
-                    props.row.bc.length == 0
+                    bcLen(props.row) == 0
                       ? "No Barcode has been created, please confirm first!"
                       : "Print Barcode"
                   }}</q-tooltip>
@@ -200,6 +200,10 @@ import incomingCreate from "./incomingCreate.vue";
 import incomingConfirmDet from "./incomingConfirmDet.vue";
 
 const $q = useQuasar();
+
+// bc is a lazy relation: an ADJ/STK header or a row with no barcode returns
+// null/undefined here, and (null).length threw inside the row render.
+const bcLen = (row) => row.bc?.length ?? 0;
 
 const rows = ref([]);
 const cols = ref([
@@ -242,7 +246,7 @@ const cols = ref([
     field: "TOT_RCV",
     sortable: true,
     align: "left",
-    format: (val) => `${val.toLocaleString()}`,
+    format: (val) => `${(val ?? 0).toLocaleString()}`,
   },
   {
     name: "MSUP_CURCD",
@@ -257,7 +261,7 @@ const cols = ref([
     field: "TOT_AMT",
     sortable: true,
     align: "left",
-    format: (val) => `${val.toLocaleString()}`,
+    format: (val) => `${(val ?? 0).toLocaleString()}`,
   },
 ]);
 

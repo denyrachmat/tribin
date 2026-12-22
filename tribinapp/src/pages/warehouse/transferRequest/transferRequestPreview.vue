@@ -216,7 +216,6 @@ const header = ref({
 });
 
 const BC = ref("");
-const scannedBarcode = ref([]);
 const barcodeScanRef = ref(null);
 
 const listItems = ref([]);
@@ -242,7 +241,6 @@ onMounted(async () => {
       // REQ_QTY: val.TLOCREQ_QTY,
       TLOCREQ_QTY: val.TLOCREQ_QTY,
       // TLOCREQ_QTY: 0,
-      IS_STOCK_EX: checkItemList(val.TLOCREQ_ITMCD) >= val.TLOCREQ_QTY,
     });
   });
 });
@@ -338,12 +336,7 @@ const onSubmitData = () => {
 
     await api_web
       .post(`inventory/transferRequest`, {
-        data: listDet.value.map((val) => ({
-          ...val,
-          listBarcode: scannedBarcode.value.filter(
-            (fil) => fil.MITM_ITMCD === val.TLOCREQ_ITMCD
-          ),
-        })),
+        data: listDet.value.map((val) => ({ ...val })),
       })
       .then(async (response) => {
         loading.value = false;
@@ -361,16 +354,18 @@ const onSubmitData = () => {
   });
 };
 
-const checkItemList = (item) =>
-  scannedBarcode.value.filter((fil) => fil.MITM_ITMCD == item)[0]?.STOCK || 0;
-
 const { dialogRef, onDialogHide, onDialogOK, onDialogCancel } =
   useDialogPluginComponent();
 
 const onScanBarcode = async (value) => {
   if (!value) return;
 
-  if (scannedBarcode.value.filter((fil) => fil.TSRVF_BC === value).length > 0) {
+  if (
+    listDet.value.filter(
+      (fil) =>
+        fil.listBarcode && fil.listBarcode.some((fil2) => fil2.TSRVF_BC === value)
+    ).length > 0
+  ) {
     $q.notify({
       color: "negative",
       message: `Barcode ${value} already scanned !!`,
@@ -459,7 +454,7 @@ const onScanBarcode = async (value) => {
 };
 
 const onClickCancel = () => {
-  if (scannedBarcode.value.length > 0) {
+  if (listDet.value.some((fil) => fil.listBarcode && fil.listBarcode.length > 0)) {
     $q.dialog({
       title: "Confirmation",
       message: `Some item already scanned, are you sure want to cancel this request ? All scanned data will be lost !!`,
@@ -474,11 +469,7 @@ const onClickCancel = () => {
 };
 
 const checkBarcodeScannedItem = (item) => {
-  return (
-    scannedBarcode.value.filter(
-      (fil) => fil.MITM_ITMCD === item.TLOCREQ_ITMCD
-    ) || []
-  );
+  return findItemonListDet(item.TLOCREQ_ITMCD)?.listBarcode || [];
 };
 
 const findItemonListDet = (item) => {

@@ -23,6 +23,14 @@
         <q-btn icon="download" color="blue" @click="onExportData()" flat>
           <q-tooltip>Export to Excel</q-tooltip>
         </q-btn>
+        <q-toggle
+          v-model="showDeleted"
+          label="Show deleted"
+          color="red"
+          @update:model-value="getItem(pagination)"
+        >
+          <q-tooltip>Show items that were deleted (can be restored)</q-tooltip>
+        </q-toggle>
       </div>
     </div>
 
@@ -91,6 +99,7 @@
               </q-td>
               <q-td auto-width>
                 <q-btn
+                  v-if="!props.row.deleted_at"
                   flat
                   :color="'orange'"
                   icon="edit"
@@ -100,6 +109,7 @@
                   <q-tooltip>Edit Data</q-tooltip>
                 </q-btn>
                 <q-btn
+                  v-if="!props.row.deleted_at"
                   flat
                   :color="props.row.DLV_STAT == 1 ? 'grey' : 'red'"
                   icon="delete"
@@ -112,6 +122,16 @@
                       ? "This item code is used by delivery, cannot delete."
                       : "Delete Data"
                   }}</q-tooltip>
+                </q-btn>
+                <q-btn
+                  v-if="props.row.deleted_at"
+                  flat
+                  color="green"
+                  icon="restore"
+                  @click="onRestore(props.row.MITM_ITMCD)"
+                  dense
+                >
+                  <q-tooltip>Restore deleted item</q-tooltip>
                 </q-btn>
               </q-td>
               <q-td v-for="col in props.cols" :key="col.name" :props="props">
@@ -173,6 +193,7 @@ const cols = ref([
 ]);
 
 const loading = ref(false);
+const showDeleted = ref(false);
 const filterCol = ref("");
 const selected = ref([]);
 const filter = ref("");
@@ -199,6 +220,8 @@ const getItem = async (paginations) => {
       searchBy: filterCol.value,
       searchValue: filter.value,
       isITMCD: 1,
+      withTrashed: showDeleted.value ? 1 : 0,
+      onlyTrashed: showDeleted.value ? 1 : 0,
       paginate: paginations,
     })
     .then((response) => {
@@ -274,13 +297,47 @@ const onDelete = (data) => {
       })
       .catch((e) => {
         console.log(e);
+        loading.value = false;
+        // 406 comes back as [[msg]] (the shape the axios interceptor walks), so
+        // .msg is undefined here and would show a useless generic text.
+        const d = e.response?.data;
+        const msg = Array.isArray(d) ? d.flat()[0] : d?.msg;
+        $q.notify({
+          type: "negative",
+          message: msg || "An error occurred",
+          position: "top",
+        });
+        getItem(pagination.value);
+      });
+  });
+};
 
+const onRestore = (code) => {
+  $q.dialog({
+    title: "Confirmation",
+    message: `Restore deleted item ${code} ?`,
+    cancel: true,
+    persistent: true,
+  }).onOk(async () => {
+    loading.value = true;
+    await api_web
+      .post(`item/restoreItem`, { id: code })
+      .then((datas) => {
+        loading.value = false;
+        $q.notify({
+          type: "positive",
+          message: datas.data.msg,
+          position: "top",
+        });
+        getItem(pagination.value);
+      })
+      .catch((e) => {
+        loading.value = false;
         $q.notify({
           type: "negative",
           message: e.response?.data?.msg || "An error occurred",
           position: "top",
         });
-        loading.value = false;
         getItem(pagination.value);
       });
   });
@@ -300,8 +357,10 @@ const onBulkDelete = () => {
       .then((datas) => {
         if (datas.data.status === false) {
           const failedItems = datas.data.failed || [];
-          const message = failedItems.length > 0 
-            ? `Failed to delete: ${failedItems.join(', ')}`
+          const message = failedItems.length > 0
+            ? `(${datas.data.deleted} deleted) Failed: ${failedItems
+                .map((f) => `${f.code} - ${f.msg}`)
+                .join("; ")}`
             : datas.data.msg || "Some items could not be deleted";
           
           $q.notify({

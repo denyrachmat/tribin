@@ -69,7 +69,11 @@
           <template v-slot:body="props">
             <q-tr :props="props">
               <q-td v-for="col in props.cols" :key="col.name" :props="props">
-                {{ col.value }}
+                <template v-if="col.name === 'TDLVORD_SLOC' && !col.value">
+                  <span class="text-grey-5">—</span>
+                  <q-tooltip>Dokumen ini tidak punya SO</q-tooltip>
+                </template>
+                <template v-else>{{ col.value }}</template>
               </q-td>
               <q-td auto-width>
                 <q-btn
@@ -88,7 +92,7 @@
                   @click="onDelete(props.row.TDLVORD_DLVCD)"
                   dense
                 >
-                  <q-tooltip>Edit Data</q-tooltip>
+                  <q-tooltip>Delete</q-tooltip>
                 </q-btn>
               </q-td>
             </q-tr>
@@ -104,6 +108,7 @@ import { api, api_web } from "boot/axios";
 import { useQuasar } from "quasar";
 
 import outgoingCreate from "./outgoingCreate.vue";
+import familyDeletePick from "./familyDeletePick.vue";
 
 const $q = useQuasar();
 
@@ -113,6 +118,13 @@ const columns = ref([
     name: "TDLVORD_DLVCD",
     label: "Delivery Order",
     field: "TDLVORD_DLVCD",
+    sortable: true,
+    align: "left",
+  },
+  {
+    name: "TDLVORD_SLOC",
+    label: "SO No",
+    field: "TDLVORD_SLOC",
     sortable: true,
     align: "left",
   },
@@ -209,18 +221,68 @@ const onClickNew = async (data = []) => {
   });
 };
 
-const onDelete = (id) => {
-  $q.dialog({
-    title: "Confirmation",
-    message: `Are you sure want to delete this data ?`,
-    cancel: true,
-    persistent: true,
-  }).onOk(async () => {
-    loading.value = true;
-    await api_web.delete(`delivery/${btoa(id)}`).then((res) => {
-      loading.value = false;
-      getOutgoingData();
+const onDelete = async (id) => {
+  // Ask which SO/SJ of the family goes, never "are you sure" for the whole
+  // family: a child delete used to take the parent and every sibling with it.
+  loading.value = true;
+  let family;
+  try {
+    family = (await api_web.get(`delivery/family-docs/${btoa(id)}`)).data;
+  } finally {
+    loading.value = false;
+  }
+
+  const rows = family.data || [];
+  const deletable = rows.filter((r) => r.can_delete);
+  if (deletable.length === 0) {
+    $q.notify({
+      color: "negative",
+      message: `Tidak ada dokumen di ${id} yang bisa dihapus.`,
     });
+    return;
+  }
+
+  const docs = await new Promise((resolve) => {
+    $q.dialog({
+      component: familyDeletePick,
+      componentProps: { rows, docNo: id },
+    })
+      .onOk((val) => resolve(val))
+      .onCancel(() => resolve(null))
+      .onDismiss(() => resolve(null));
   });
+
+  if (!docs || docs.length === 0) return;
+
+  const banks = rows
+    .filter((r) => docs.includes(r.TDLVORD_DLVCD) && (r.banks || []).length)
+    .map((r) => `${r.TDLVORD_DLVCD} terdaftar ke rekening ${r.banks.join(", ")}.`);
+  if (banks.length) {
+    const go = await new Promise((resolve) => {
+      $q.dialog({
+        title: "Konfirmasi Rekening",
+        message: `${banks.join(" ")} Tetap hapus?`,
+        cancel: true,
+        persistent: true,
+      })
+        .onOk(() => resolve(true))
+        .onCancel(() => resolve(false));
+    });
+    if (!go) return;
+  }
+
+  loading.value = true;
+  try {
+    const res = await api_web.delete(`delivery/${btoa(id)}`, {
+      data: { docs },
+    });
+    $q.notify({
+      color: "positive",
+      message: `Terhapus: ${(res.data.deleted || []).join(", ")}`,
+    });
+  } finally {
+    loading.value = false;
+    getOutgoingData();
+  }
 };
 </script>

@@ -63,7 +63,11 @@
           <template v-slot:body="props">
             <q-tr :props="props">
               <q-td v-for="col in props.cols" :key="col.name" :props="props">
-                {{ col.value }}
+                <template v-if="col.name === 'TDLVORD_SLOC' && !col.value">
+                  <span class="text-grey-5">—</span>
+                  <q-tooltip>Dokumen ini tidak punya SO</q-tooltip>
+                </template>
+                <template v-else>{{ col.value }}</template>
               </q-td>
               <q-td auto-width>
                 <q-btn
@@ -88,6 +92,7 @@ import { onMounted, ref } from "vue";
 import { api, api_web } from "boot/axios";
 import { useQuasar } from "quasar";
 import onCheckItem from "./onCheckItem.vue";
+import doPick from "./doPick.vue";
 
 const $q = useQuasar()
 
@@ -97,6 +102,13 @@ const columns = ref([
     name: "TDLVORD_DLVCD",
     label: "DO Number",
     field: "TDLVORD_DLVCD",
+    sortable: true,
+    align: "left",
+  },
+  {
+    name: "TDLVORD_SLOC",
+    label: "SO No",
+    field: "TDLVORD_SLOC",
     sortable: true,
     align: "left",
   },
@@ -132,17 +144,48 @@ const getUnconfirmData = async () => {
     });
 }
 
-const onConfirm = (val) => {
-  console.log(val)
+// t_0b7f7dc4 -- one base number can hold several unconfirmed child DOs
+// (SP-26-0897/7 and /8). Ask which one first; a single DO opens straight away.
+const openCheckItem = (idHead, dataHeader, exactDoc) => {
   $q.dialog({
     component: onCheckItem,
     componentProps: {
-      idHead: val.TDLVORD_DLVCD,
-      dataHeader: val,
+      idHead,
+      dataHeader,
+      exactDoc,
     },
     // persistent: true,
-  }).onOk(async (val) => {
+  }).onOk(async () => {
     getUnconfirmData()
+  });
+}
+
+const onConfirm = async (val) => {
+  const base = val.TDLVORD_DLVCD;
+  let docs = [];
+  await api_web
+    .get(`delivery/unconfirmed-docs/${btoa(base)}`)
+    .then((response) => {
+      docs = response.data.data || [];
+    })
+    .catch(() => {
+      docs = [];
+    });
+
+  if (docs.length <= 1) {
+    openCheckItem(base, val, false);
+    return;
+  }
+
+  $q.dialog({
+    component: doPick,
+    componentProps: {
+      rows: docs,
+      docNo: base,
+    },
+  }).onOk((picked) => {
+    // always exact: the picked number is a full child DO (SP-26-0897/8)
+    openCheckItem(picked, { ...val, TDLVORD_DLVCD: picked }, true);
   });
 }
 </script>

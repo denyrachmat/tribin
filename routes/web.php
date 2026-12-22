@@ -322,6 +322,8 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('unconfirmed-form', [DeliveryController::class, 'formUnconfirmed']);
             Route::post('unconfirmed', [DeliveryController::class, 'unconfirmed']);
             Route::get('getDetailUnconfirm/{dlvid}', [DeliveryController::class, 'getDetailUnconfirm']);
+            // t_0b7f7dc4 -- pending child DOs of one family, for the "which DO?" picker.
+            Route::get('unconfirmed-docs/{dlvid}', [DeliveryController::class, 'unconfirmedDocs'])->where('dlvid', '.*');
             Route::post('confirm', [DeliveryController::class, 'confirmOutgoing']);
             Route::get('outstanding-warehouse', [DeliveryController::class, 'outstandingWarehouse']);
             Route::post('outstanding-warehouse-api', [DeliveryController::class, 'outstandingWarehouseAPI']);

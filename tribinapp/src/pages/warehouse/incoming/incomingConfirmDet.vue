@@ -454,7 +454,7 @@ const getPO = async (val, cols = "TPCHORD_PCHCD") => {
     });
 };
 
-const getInvoice = async (val, cols = "TDLVORD_DLVCD") => {
+const getInvoice = async (val, cols = "DLVCD_OR_INVCD") => {
   loading.value = true;
   await api_web
     .post("invoices/search", {

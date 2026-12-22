@@ -2790,8 +2790,49 @@ class DeliveryController extends Controller
         ];
     }
 
-    function getDetailUnconfirm($dlvcd)
+    /**
+     * t_0b7f7dc4 -- one family (base number) can hold several child DOs
+     * (SP-26-0897/7 and /8) that are still unconfirmed. unconfirmed() groups by
+     * base, so the user cannot tell which DO they are confirming. This returns
+     * the still-pending child DOs of one family so the SPA can ask which one
+     * before the Item Check dialog. One row per DO: number, date, invoice, SO
+     * and how many open lines it has.
+     */
+    function unconfirmedDocs($dlvcd)
     {
+        $base = base64_decode($dlvcd);
+
+        $rows = T_DLVORDHEAD::on($this->dedicatedConnection)
+            ->select(
+                'TDLVORD_DLVCD',
+                'TDLVORD_ISSUDT',
+                'TDLVORD_INVCD',
+                DB::raw('MIN(TDLVORDDETA_SLOCD) AS TDLVORD_SLOC'),
+                DB::raw('COUNT(*) AS OPEN_LINES')
+            )
+            ->join('T_DLVORDDETA', function ($join) {
+                $join->on('T_DLVORDHEAD.TDLVORD_DLVCD', '=', 'T_DLVORDDETA.TDLVORDDETA_DLVCD')
+                    ->on('T_DLVORDHEAD.TDLVORD_BRANCH', '=', 'T_DLVORDDETA.TDLVORDDETA_BRANCH')
+                    ->whereNull(DB::raw("NULLIF(TDLVORDDETA_ITMCD_ACT, '')"));
+            })
+            ->where('T_DLVORDHEAD.TDLVORD_BRANCH', Auth::user()->branch)
+            // same head types as unconfirmed(): service/POS never reach this
+            // screen, so the picker must not offer them either.
+            ->whereIn('TDLVORD_TYPE', [1, 2, 3])
+            ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), '=', $base)
+            ->whereNull('T_DLVORDDETA.deleted_at')
+            ->groupBy('TDLVORD_DLVCD', 'TDLVORD_ISSUDT', 'TDLVORD_INVCD')
+            ->orderBy('TDLVORD_DLVCD')
+            ->get();
+
+        return ['data' => $rows];
+    }
+
+    function getDetailUnconfirm($dlvcd, Request $request)
+    {
+        // t_0b7f7dc4 -- ?exact=1 narrows the family to ONE child DO (the number
+        // the user picked). Old callers pass no flag and keep the family scope.
+        $exactDoc = $request->boolean('exact') ? base64_decode($dlvcd) : null;
         $getDet = T_DLVORDDETA::on($this->dedicatedConnection)->select(
             'T_DLVORDDETA.id',
             'T_DLVORDDETA.TDLVORDDETA_DLVCD',
@@ -2821,7 +2862,15 @@ class DeliveryController extends Controller
                 $join->on('T_DLVORDDETA.TDLVORDDETA_DLVCD', '=', 'TDLVORDHEAD_ALIAS.TDLVORD_DLVCD')
                     ->on('T_DLVORDDETA.TDLVORDDETA_BRANCH', '=', 'TDLVORDHEAD_ALIAS.TDLVORD_BRANCH');
             })
-            ->where(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), '=', base64_decode($dlvcd))
+            ->where(function ($q) use ($dlvcd, $exactDoc) {
+                if ($exactDoc !== null) {
+                    // A child DO carries its own full number (SP-26-0897/7), so
+                    // exact means the whole DLVCD, not the base.
+                    $q->where('TDLVORDDETA_DLVCD', '=', $exactDoc);
+                } else {
+                    $q->where(DB::raw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1)"), '=', base64_decode($dlvcd));
+                }
+            })
             ->whereNull(DB::raw("NULLIF(TDLVORDDETA_ITMCD_ACT, '')"))
             ->get();
 
@@ -2835,6 +2884,7 @@ class DeliveryController extends Controller
         $carriedCache = [];
         foreach ($rows as &$row) {
             $row['DEFAULT_ITMCD_ACT'] = null;
+            $row['LOCKED_ITMCD_ACT'] = false;
 
             $slocd = $row['TDLVORDDETA_SLOCD'] ?? null;
             if (!$this->isRenewalSlocd($slocd)) {
@@ -2859,11 +2909,12 @@ class DeliveryController extends Controller
                 continue;
             }
             $code = $codes->first();
-            if (!array_key_exists($code, $carried) || $carried[$code] <= 0) {
-                continue;
-            }
 
+            // Always propose the code the parent SO shipped - even after the
+            // stock came back - so the field is never blank. It is only LOCKED
+            // while that code still has carried qty (not yet returned).
             $row['DEFAULT_ITMCD_ACT'] = $code;
+            $row['LOCKED_ITMCD_ACT'] = array_key_exists($code, $carried) && $carried[$code] > 0;
         }
         unset($row);
 
@@ -3081,11 +3132,22 @@ class DeliveryController extends Controller
     {
         ini_set('max_execution_time', 300);
         if (count($request->data) > 0) {
+            // t_0b7f7dc4 -- `id` may now be a child DO (SP-26-0897/7) so the
+            // confirmation lands on the chosen document. Resolve the exact head
+            // first and fall back to the family lookup the old base-number
+            // callers rely on. $dlvBase is the family key for everything below
+            // that is still family-scoped (kwitansi guard, repeat detection).
             $getInv = T_DLVORDHEAD::on($this->dedicatedConnection)
+                ->where('TDLVORD_DLVCD', $request->id)
+                ->first();
+
+            $dlvBase = explode('/', (string) $request->id)[0];
+
+            $getInv ??= T_DLVORDHEAD::on($this->dedicatedConnection)
                 ->where(DB::raw("CASE WHEN TDLVORD_TYPE = 4 OR TDLVORD_TYPE = 5
                     THEN TDLVORD_DLVCD
                     ELSE substring_index(TDLVORD_DLVCD, '/', 1)
-                END"), $request->id)
+                END"), $dlvBase)
                 ->first();
 
             $dlvType = (int) ($getInv->TDLVORD_TYPE ?? 1);
@@ -3216,7 +3278,7 @@ class DeliveryController extends Controller
             // The family is keyed exactly like the UPDATE further down, so the guard
             // and the write look at the same rows.
             $familyRecNo = T_DLVORDHEAD::on($this->dedicatedConnection)
-                ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $request->id)
+                ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $dlvBase)
                 ->whereNotNull('TDLVORD_REC_NO')
                 ->where('TDLVORD_REC_NO', '!=', '')
                 ->value('TDLVORD_REC_NO');
@@ -3228,10 +3290,10 @@ class DeliveryController extends Controller
             // below, so a repeat cannot post the invoice a second time either.
             if (!empty($familyRecNo)) {
                 $stillOpen = T_DLVORDDETA::on($this->dedicatedConnection)
-                    ->whereIn('TDLVORDDETA_DLVCD', function ($q) use ($request) {
+                    ->whereIn('TDLVORDDETA_DLVCD', function ($q) use ($dlvBase) {
                         $q->select('TDLVORD_DLVCD')
                             ->from('T_DLVORDHEAD')
-                            ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $request->id);
+                            ->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $dlvBase);
                     })
                     ->where(function ($q) {
                         $q->whereNull('TDLVORDDETA_ITMCD_ACT')
@@ -3246,7 +3308,6 @@ class DeliveryController extends Controller
                     ]], 409);
                 }
             }
-
 
             // Kwitansi belongs to the INVOICE of the head being confirmed, not to
             // the DO family: a renewal child carries its own TDLVORD_INVCD and must
@@ -3271,6 +3332,7 @@ class DeliveryController extends Controller
                 ->whereNotNull('TDLVORD_REC_NO')
                 ->where('TDLVORD_REC_NO', '!=', '')
                 ->value('TDLVORD_REC_NO') : null;
+
 
             // return env('ACC_URL');
 
@@ -3337,7 +3399,7 @@ class DeliveryController extends Controller
             if ($invCd) {
                 $recNoQuery->where('TDLVORD_INVCD', $invCd);
             } else {
-                $recNoQuery->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $request->id);
+                $recNoQuery->where(DB::raw("SUBSTRING_INDEX(TDLVORD_DLVCD, '/', 1)"), $dlvBase);
             }
             $recNoQuery->update([
                 'TDLVORD_REC_NO' => $IDKwitansi

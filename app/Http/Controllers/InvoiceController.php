@@ -238,7 +238,15 @@ class InvoiceController extends Controller
         }
 
         if (!empty($request->searchBy)) {
-            $data->where($request->searchBy, 'like', '%' . $request->searchValue . '%');
+            if ($request->searchBy === 'DLVCD_OR_INVCD') {
+                // Satu kotak cari untuk nomor SP maupun nomor invoice.
+                $data->where(function ($q) use ($request) {
+                    $q->where('TDLVORD_INVCD', 'like', '%' . $request->searchValue . '%')
+                      ->orWhere('TDLVORD_DLVCD', 'like', '%' . $request->searchValue . '%');
+                });
+            } else {
+                $data->where($request->searchBy, 'like', '%' . $request->searchValue . '%');
+            }
         }
 
         if ($request->has('pagination') && !empty($request->pagination)) {
@@ -429,6 +437,7 @@ class InvoiceController extends Controller
             'MCUS_CUSNM'        => 'g.cusnm',
             'TDLVORD_INVCD'     => 'g.invcd',
             'TDLVORD_CUSCD'     => 'g.cuscd',
+            'DLVCD_OR_INVCD'    => "CONCAT_WS(' ', g.invcd, g.fam)",
         ];
         $bindings = [self::SERVICE_ITEM_RX];
         if (!empty($request->searchValue)) {
@@ -574,6 +583,8 @@ class InvoiceController extends Controller
             'MCUS_CUSNM'    => 'dh.cus',
             'TDLVORD_INVCD' => 'dh.invcd',
             'TDLVORD_CUSCD' => 'dh.cus',
+            // Satu kotak cari: nomor SP maupun nomor invoice (JAT Invoice No).
+            'DLVCD_OR_INVCD' => "CONCAT_WS(' ', dh.invcd, x.fam)",
         ];
         $bindings = [self::SERVICE_ITEM_RX];
         if (!empty($request->searchValue)) {

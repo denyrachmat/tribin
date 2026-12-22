@@ -979,6 +979,22 @@ class ReceiveController extends Controller
                 'TRCV_SUBMITTED_AT' => date('Y-m-d H:i:s'),
                 'TRCV_SUBMITTED_BY' => Auth::user()->nick_name,
             ]);
+
+            // This path posts stock through the barcode confirm instead of
+            // submit(), so it must also write returned_at - otherwise the
+            // returned delivery line stays locked in Outgoing Confirmation
+            // (carriedQty still sees it as shipped).
+            $head = T_RCV_HEAD::on($this->dedicatedConnection)
+                ->where('TRCV_RCVCD', $request->TRCV_RCVCD)
+                ->where('TRCV_BRANCH', Auth::user()->branch)
+                ->first();
+
+            if ($head) {
+                $codes = array_map(function ($f) {
+                    return $f['item_code'] ?? null;
+                }, $cekConfirmed);
+                $this->markReturnedLines($this->dedicatedConnection, $head, $codes);
+            }
         }
 
         return ['MSG' => 'Submitted successfully'];

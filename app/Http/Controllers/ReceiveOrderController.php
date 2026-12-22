@@ -347,15 +347,17 @@ class ReceiveOrderController extends Controller
                             ->whereColumn('c.CITRN_BRANCH', 'h.TDLVORD_BRANCH')
                             ->whereIn('c.CITRN_FORM', ['OUT-SHP', 'OUT-TRF-SO-CONF'])
                             ->whereNull('c.deleted_at')
-                            ->whereRaw("SUBSTRING_INDEX(c.CITRN_DOCNO, '/', 1) = SUBSTRING_INDEX(h.TDLVORD_DLVCD, '/', 1)");
+                            ->whereColumn('c.CITRN_DOCNO', 'h.TDLVORD_DLVCD');
                     })
                     ->distinct()->pluck('h.TDLVORD_DLVCD')->all();
                 if (!empty($unconfirmedDo)) {
                     $msg = 'SO ' . $baseSo . ' masih punya DO belum dikonfirmasi: '
                         . implode(', ', $unconfirmedDo) . '. Konfirmasi DO tersebut sebelum Re-create.';
+                    // Shape read by tribinapp/src/boot/axios.js: the 422 branch
+                    // iterates e.response.data.message as the errors map
+                    // (errors[key].map(...)), so the map must live under `message`.
                     return response()->json([
-                        'message' => $msg,
-                        'errors' => ['TSLO_SLOCD' => [$msg]],
+                        'message' => ['TSLO_SLOCD' => [$msg]],
                     ], 422);
                 }
 

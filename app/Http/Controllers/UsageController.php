@@ -18,7 +18,12 @@ class UsageController extends Controller
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     function index()
@@ -31,8 +36,9 @@ class UsageController extends Controller
 
     public function importFromAnotherCompany(Request $request)
     {
+        $from = \App\Support\CompanyConnection::conn($request->fromConnection, $this->dedicatedConnection);
         $currentDBName = DB::connection($this->dedicatedConnection)->getDatabaseName();
-        $RS = DB::connection($request->fromConnection)->table('M_USAGE AS A')
+        $RS = DB::connection($from)->table('M_USAGE AS A')
             ->select('A.*')
             // ->leftJoin($currentDBName . '.M_USAGE AS B', 'A.MUSAGE_CD', '=', 'B.MUSAGE_CD')
             ->leftJoin($currentDBName . '.M_USAGE as B', function ($join) {

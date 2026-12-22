@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\CompanyGroup;
 use App\Models\M_COND_GROUP;
 use App\Models\M_Condition;
+use App\Models\C_SPK;
 use App\Models\M_ITM;
 use App\Models\M_USAGE;
 use App\Models\T_DLVORDDETA;
@@ -20,25 +21,33 @@ use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\Log;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use charlieuki\ReceiptPrinter\ReceiptPrinter as ReceiptPrinter;
 use App\Models\BranchPaymentAccount;
 use App\Models\User;
 use App\Models\M_CUS;
+use App\Support\SalesReportDiscountAllocator;
 
 use App\Traits\gencodeTraits;
 use App\Traits\taxesTraits;
 use App\Traits\accTraits;
+use App\Traits\SalesReportFilterTraits;
 
 class ReceiveOrderController extends Controller
 {
-    use gencodeTraits, taxesTraits, accTraits;
+    use gencodeTraits, taxesTraits, accTraits, SalesReportFilterTraits;
     protected $dedicatedConnection;
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     public function testPrint()
@@ -241,7 +250,11 @@ class ReceiveOrderController extends Controller
                 'TSLODETA_BRANCH' => Auth::user()->branch
             ];
 
-            $totalAmount += $request->TSLODETA_PRC[$i];
+            // Tax base is the transaction amount, i.e. QTY * PRC — the same
+            // contract saveAPI() already used. Summing PRC alone is only equal
+            // when every line has qty 1; with qty > 1 it under-states the base
+            // and therefore the tax. Deliberately not kept for "compatibility".
+            $totalAmount += $request->TSLODETA_ITMQT[$i] * $request->TSLODETA_PRC[$i];
         }
 
         T_SLOHEAD::on($this->dedicatedConnection)->create($quotationHeader);
@@ -307,11 +320,82 @@ class ReceiveOrderController extends Controller
 
         if ($request->has('TSLO_SLOCD') && !empty($request->TSLO_SLOCD)) {
             if ($request->isRecreate) {
-                $cekSLOData = T_SLOHEAD::on($this->dedicatedConnection)->where('TSLO_SLOCD', 'like', $request->TSLO_SLOCD . '%')->orderBy('created_at', 'desc')->first();
-                $newDocumentCode = $request->TSLO_SLOCD . (str_contains($cekSLOData->TSLO_SLOCD, '-') ? '-' . sprintf('%03d', (int) substr($cekSLOData->TSLO_SLOCD, -3) + 1) : '-001');
-                $LastLine = $cekSLOData->TSLO_LINE;
+                // A renewal SO is <base>-NNN. Strip an existing suffix before
+                // minting the next one, otherwise re-creating a renewal nests
+                // it (2026-004 -> 2026-004-005).
+                // Strip EVERY suffix, not one: a document that already nested
+                // (2026-003-004) keeps "-003" and nests again (-003-005), so
+                // a single-suffix pattern can never unwind it back to the base.
+                $baseSo = preg_replace('/(-\d{3})+$/', '', $request->TSLO_SLOCD);
+
+                // A renewal may only be issued once every delivery order of the
+                // base SO family is confirmed (has an OUT-SHP / OUT-TRF-SO-CONF
+                // ledger). Otherwise stock still in flight for the old SO gets
+                // re-billed by the new one.
+                $unconfirmedDo = DB::connection($this->dedicatedConnection)
+                    ->table('T_DLVORDDETA as d')
+                    ->join('T_DLVORDHEAD as h', 'h.TDLVORD_DLVCD', '=', 'd.TDLVORDDETA_DLVCD')
+                    ->whereNull('d.deleted_at')
+                    ->where(function ($q) use ($baseSo) {
+                        $q->where('d.TDLVORDDETA_SLOCD', $baseSo)
+                            ->orWhere('d.TDLVORDDETA_SLOCD', 'like', $baseSo . '-%');
+                    })
+                    ->whereIn('h.TDLVORD_TYPE', [1, 2, 3])
+                    ->where('h.TDLVORD_BRANCH', Auth::user()->branch)
+                    ->whereNotExists(function ($q) {
+                        $q->select(DB::raw(1))->from('C_ITRN as c')
+                            ->whereColumn('c.CITRN_BRANCH', 'h.TDLVORD_BRANCH')
+                            ->whereIn('c.CITRN_FORM', ['OUT-SHP', 'OUT-TRF-SO-CONF'])
+                            ->whereNull('c.deleted_at')
+                            ->whereRaw("SUBSTRING_INDEX(c.CITRN_DOCNO, '/', 1) = SUBSTRING_INDEX(h.TDLVORD_DLVCD, '/', 1)");
+                    })
+                    ->distinct()->pluck('h.TDLVORD_DLVCD')->all();
+                if (!empty($unconfirmedDo)) {
+                    $msg = 'SO ' . $baseSo . ' masih punya DO belum dikonfirmasi: '
+                        . implode(', ', $unconfirmedDo) . '. Konfirmasi DO tersebut sebelum Re-create.';
+                    return response()->json([
+                        'message' => $msg,
+                        'errors' => ['TSLO_SLOCD' => [$msg]],
+                    ], 422);
+                }
+
+                // A renewal may only bill the customer of the SO it renews.
+                // Nothing compared the two, so "Re-create" let an operator pick
+                // a different customer and re-bill another party's stock (the
+                // children of SP-26-1067 were billed to RODAKONSTRUKSI while the
+                // base SO belongs to TANAH MAS).
+                $rootHead = T_SLOHEAD::on($this->dedicatedConnection)
+                    ->where('TSLO_SLOCD', $baseSo)
+                    ->where('TSLO_BRANCH', Auth::user()->branch)
+                    ->first();
+                if ($rootHead && trim((string) $request->TSLO_CUSCD) !== trim((string) $rootHead->TSLO_CUSCD)) {
+                    return response()->json([
+                        'TSLO_CUSCD' => [
+                            'Customer must match the renewed SO ' . $baseSo . ' (' . $rootHead->TSLO_CUSCD . ').',
+                        ],
+                    ], 422);
+                }
+                // Order by the document code, not created_at: siblings are
+                // saved in the same second, so created_at picks an arbitrary
+                // one and the same suffix gets minted twice.
+                $lastSuffix = T_SLOHEAD::on($this->dedicatedConnection)
+                    ->where('TSLO_SLOCD', 'like', $baseSo . '%')
+                    ->where('TSLO_BRANCH', Auth::user()->branch)
+                    ->orderBy('TSLO_SLOCD', 'desc')->first();
+                $nextSuffix = $lastSuffix && str_contains($lastSuffix->TSLO_SLOCD, '-')
+                    ? (int) substr($lastSuffix->TSLO_SLOCD, -3) + 1 : 1;
+                $newDocumentCode = $baseSo . '-' . sprintf('%03d', $nextSuffix);
+                $LastLine = $lastSuffix ? $lastSuffix->TSLO_LINE : $LastLine;
             } else {
+                // Editing an existing SO: keep its own TSLO_LINE, never the
+                // monthly max, or the row is written under a different key.
                 $newDocumentCode = $request->TSLO_SLOCD;
+                $existing = T_SLOHEAD::on($this->dedicatedConnection)
+                    ->where('TSLO_SLOCD', $newDocumentCode)
+                    ->where('TSLO_BRANCH', Auth::user()->branch)->first();
+                if ($existing) {
+                    $LastLine = $existing->TSLO_LINE;
+                }
             }
         } else {
             if (!$LastLine) {
@@ -362,9 +446,12 @@ class ReceiveOrderController extends Controller
             'TSLO_BRANCH' => Auth::user()->branch
         ];
 
+        // Key on the table's real unique pair. TSLO_LINE is not unique -- two
+        // SOs in the same month can share it -- so matching on it made an
+        // edit fall through to an INSERT and hit the unique constraint.
         T_SLOHEAD::on($this->dedicatedConnection)->updateOrCreate([
             'TSLO_SLOCD' => $newDocumentCode,
-            'TSLO_LINE' => $LastLine,
+            'TSLO_BRANCH' => Auth::user()->branch,
         ], $quotationHeader);
 
         T_SLODETA::on($this->dedicatedConnection)->where('TSLODETA_SLOCD', $newDocumentCode)->delete();
@@ -483,6 +570,9 @@ class ReceiveOrderController extends Controller
         ];
 
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
 
         $RS = T_SLOHEAD::on($this->dedicatedConnection)->select([
             "TSLO_SLOCD",
@@ -734,27 +824,119 @@ class ReceiveOrderController extends Controller
 
         if ($request->fileType === 'json') {
             return ['data' => $RS];
-        } else {
-            $spreadsheet = new Spreadsheet();
-            $sheet = $spreadsheet->getActiveSheet();
-            $sheet->setTitle('RECEIVED-ORDER');
-            $sheet->freezePane('A2');
+        }
 
-            $sheet->fromArray(array_keys($RS[0]), null, 'A1');
-            $sheet->fromArray($RS, null, 'A2');
+        // Named after THIS report. The previous name (and the JS blob name) was
+        // copy-pasted from the sales report, so the downloaded file said
+        // "Sales Report" for a Receive Order listing.
+        $filename = 'Receive Order Report ' . $request->dateFrom . ' to ' . $request->dateTo;
 
-            foreach (range('A', 'Z') as $r) {
-                $sheet->getColumnDimension($r)->setAutoSize(true);
+        if ($request->fileType === 'pdf') {
+            $documents = $this->receiveOrderDocuments($RS);
+
+            $grandQty = 0.0;
+            $grandAmount = 0.0;
+            foreach ($documents as $doc) {
+                $grandQty += $doc['qty'];
+                $grandAmount += $doc['amount'];
             }
 
-            $stringjudul = "Recived-Order Report " . date('Y-m-d H:i:s');
-            $writer = IOFactory::createWriter($spreadsheet, 'Xlsx');
-            $filename = $stringjudul;
-            header('Content-Type: application/vnd.ms-excel');
-            header('Content-Disposition: attachment;filename="' . $filename . '.xlsx"');
-            header('Cache-Control: max-age=0');
-            $writer->save('php://output');
+            return Pdf::setPaper('A4', 'portrait')
+                ->loadView('pdf.receiveOrderReport', [
+                    'documents' => $documents,
+                    'grandQty' => $grandQty,
+                    'grandAmount' => $grandAmount,
+                    'dateFrom' => $request->dateFrom,
+                    'dateTo' => $request->dateTo,
+                    'printedAt' => date('d M Y H:i'),
+                    'header' => CompanyGroup::where('connection', $this->dedicatedConnection)->value('name')
+                        ?: 'RECEIVE ORDER REPORT',
+                ])
+                ->setOptions([
+                    'isRemoteEnabled' => false,
+                    'dpi' => 96,
+                    'defaultFont' => 'Helvetica',
+                ])
+                ->download($filename . '.pdf');
         }
+
+        $spreadsheet = new Spreadsheet();
+        $sheet = $spreadsheet->getActiveSheet();
+        $sheet->setTitle('RECEIVED-ORDER');
+        $sheet->freezePane('A2');
+
+        // A period with no rows has no keys to print; without this the export
+        // failed on $RS[0] instead of returning an empty sheet.
+        if (!empty($RS)) {
+            $sheet->fromArray(array_keys($RS[0]), null, 'A1');
+            $sheet->fromArray($RS, null, 'A2');
+        }
+
+        foreach (range('A', 'Z') as $r) {
+            $sheet->getColumnDimension($r)->setAutoSize(true);
+        }
+
+        $writer = IOFactory::createWriter($spreadsheet, 'Xlsx');
+        header('Content-Type: application/vnd.ms-excel');
+        header('Content-Disposition: attachment;filename="' . $filename . '.xlsx"');
+        header('Cache-Control: max-age=0');
+        $writer->save('php://output');
+    }
+
+    /**
+     * Report rows grouped per Receive Order document, for the PDF listing.
+     *
+     * The item lines stay under their own document so the view can print the
+     * document columns once and close the document with a Subtotal. Grouping
+     * needs each document's lines contiguous, and the report query returns rows
+     * in no guaranteed order, so the sort is explicit.
+     *
+     * @param  array<int,array> $rows report rows (header joined to item + customer)
+     * @return array<int,array>        no/doc/date/cust/qty/amount/lines per document
+     */
+    protected function receiveOrderDocuments(array $rows): array
+    {
+        usort($rows, function ($a, $b) {
+            return [(string) $a['TSLO_ISSUDT'], (string) $a['TSLO_SLOCD']]
+                <=> [(string) $b['TSLO_ISSUDT'], (string) $b['TSLO_SLOCD']];
+        });
+
+        $documents = [];
+
+        foreach ($rows as $r) {
+            // Slocd alone is not unique across branches in T_SLOHEAD.
+            $key = $r['TSLO_SLOCD'] . '|' . ($r['TSLO_BRANCH'] ?? '');
+
+            if (!isset($documents[$key])) {
+                $documents[$key] = [
+                    'no' => count($documents) + 1,
+                    'doc' => $r['TSLO_SLOCD'],
+                    'date' => $r['TSLO_ISSUDT'],
+                    'cust' => $r['MCUS_CUSNM'],
+                    'qty' => 0.0,
+                    'amount' => 0.0,
+                    'lines' => [],
+                ];
+            }
+
+            // A header with no surviving detail line still prints, with an empty
+            // line, so the document does not vanish from the listing.
+            $qty = (float) $r['TSLODETA_ITMQT'];
+            $price = (float) $r['TSLODETA_PRC'];
+            $amount = $qty * $price;
+
+            $documents[$key]['qty'] += $qty;
+            $documents[$key]['amount'] += $amount;
+            $documents[$key]['lines'][] = [
+                'itmcd' => $r['TSLODETA_ITMCD'],
+                'itmnm' => $r['MITM_ITMNM'],
+                'qty' => $qty,
+                'price' => $price,
+                'amount' => $amount,
+            ];
+        }
+
+        return array_values($documents);
     }
 
     function notificationsDraft()
@@ -762,6 +944,9 @@ class ReceiveOrderController extends Controller
         $dataTobeUpproved = [];
         $dataPurchaseRequestApproved = [];
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['marketing', 'marketing_adm'])) {
             # Query untuk data Purchase Order Draft
             $RSDetail = DB::connection($this->dedicatedConnection)->table('T_SLO_DRAFT_DETAIL')
@@ -811,6 +996,30 @@ class ReceiveOrderController extends Controller
         return view('tribinapp_layouts', ['routeApp' => 'salesReport']);
     }
 
+    /**
+     * Sales Report with a month picker and a branch filter.
+     *
+     * Kept as its own form rather than replacing salesReportForm, so the existing
+     * report stays untouched for anyone who depends on the plain date range.
+     */
+    public function monthlySalesReportForm()
+    {
+        return view('tribinapp_layouts', ['routeApp' => 'monthlySalesReport']);
+    }
+
+    /**
+     * Branches this user may filter the report by, for the form's dropdown.
+     *
+     * This method name is also declared on SalesReportFilterTraits; the trait's
+     * version was renamed to salesReportBranchOptionList() because a class method
+     * always shadows a same-named trait method, which made this one recurse into
+     * itself until the memory limit was exhausted.
+     */
+    public function salesReportBranchOptions()
+    {
+        return ['data' => $this->salesReportBranchOptionList()];
+    }
+
     public function salesReportByCustForm()
     {
         return view('tribinapp_layouts', ['routeApp' => 'salesReportByCust']);
@@ -821,6 +1030,9 @@ class ReceiveOrderController extends Controller
         set_time_limit(600);
 
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
 
         // ==== List kategori ====
         $listCat = [];
@@ -837,74 +1049,140 @@ class ReceiveOrderController extends Controller
         // return $listCat;
 
         // ==== Output data ====
-        $hasilTemp = [
-            'BARU' => [],
-            'PERPANJANGAN' => [],
-        ];
+        $groupByBranch = false;
 
-        // ==== Meta totals (subtotal + grand total) ====
-        $meta = [
-            'BARU' => [
-                'grand' => ['qty' => 0, 'tax' => 0, 'total' => 0, 'qty_fmt' => 'Rp 0', 'tax_fmt' => 'Rp 0', 'total_fmt' => 'Rp 0'],
-            ],
-            'PERPANJANGAN' => [
-                'grand' => ['qty' => 0, 'tax' => 0, 'total' => 0, 'qty_fmt' => 'Rp 0', 'tax_fmt' => 'Rp 0', 'total_fmt' => 'Rp 0'],
-            ],
-            // subtotal: $meta['sub'][SECTION][CAT][USAGE] => qty,tax,total + *_fmt
-            'sub' => [
-                'BARU' => [],
-                'PERPANJANGAN' => [],
-            ],
-        ];
+        $hasilTemp = [];
+
+        // ==== Meta totals (subtotal + grand total), one set per branch bucket ====
+        // Same shape the blade has always read ($meta[SECTION]['grand'],
+        // $meta['catsub'][SECTION], $meta['sub'][SECTION]), just keyed by branch
+        // first: $meta[$bKey][...].
+        $emptyMeta = function (): array {
+            $zero = ['qty' => 0, 'tax' => 0, 'disc' => 0, 'total' => 0, 'qty_fmt' => 'Rp 0', 'tax_fmt' => 'Rp 0', 'disc_fmt' => 'Rp 0', 'total_fmt' => 'Rp 0'];
+
+            return [
+                'BARU' => ['grand' => $zero],
+                'PERPANJANGAN' => ['grand' => $zero],
+                // per-category rollup: ['catsub'][SECTION][CAT] => qty,tax,disc,total + *_fmt
+                'catsub' => ['BARU' => [], 'PERPANJANGAN' => []],
+                // subtotal: ['sub'][SECTION][CAT][USAGE] => qty,tax,disc,total + *_fmt
+                'sub' => ['BARU' => [], 'PERPANJANGAN' => []],
+            ];
+        };
+
+        $meta = [];
 
         // ==== 1 query saja ====
-        $q = DB::connection($this->dedicatedConnection)
-            ->table('V_SALES_REPORT')
-            ->whereBetween('SLODET_DATE', [
-                "{$request->input('fdate')} 00:00:00",
-                "{$request->input('ldate')} 23:59:59",
-            ])
-            ->when(!empty($listCat), function ($qq) use ($listCat) {
-                $qq->whereIn(DB::raw("COALESCE(MITM_ITMCAT, '-')"), $listCat);
-            })
-            ->when(!in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager']), function ($qq) {
-                $qq->where('created_by', Auth::user()->nick_name);
-            })
-            // Ambil kolom seperlunya (tambahkan kalau ada yang dipakai di view)
-            ->select([
-                DB::raw("COALESCE(MITM_ITMCAT, '-') as MITM_ITMCAT"),
-                'MUSAGE_ALIAS',
-                'TSLO_SLOCD',
-                'MITM_ITMCD',
-                'MITM_ITMNM',
-                'TDLVORDDETA_DLVCD',
-                'TQUO_PROJECT_LOCATION',
-                'CSPK_PIC_AS',
-                'CSPK_PIC_NAME',
-                'MCUS_CUSNM',
-                'TSLODETA_ITMQT',
-                'totalTax',
-                'name',
-                'TSLODETA_PERIOD_FR',
-                'TSLODETA_PERIOD_TO',
-            ])
-            ->orderBy('MITM_ITMCAT')
-            ->orderBy('MUSAGE_ALIAS');
+        // Month (mode=month) and branch filtering are optional; without them the
+        // resolved period is exactly the manual fdate/ldate the caller sent, and
+        // the plain view is queried, so the previous behaviour is preserved.
+        $period = $this->resolveSalesReportPeriod($request);
+
+        if ($period === null) {
+            return response()->json([
+                'error' => ['Pilih bulan laporan, atau isi tanggal awal dan tanggal akhir.'],
+            ], 406);
+        }
+
+        $filteringByBranch = $this->wantsSalesReportBranch($request);
+        $branch = $this->resolveSalesReportBranch($request);
+        $reportView = $this->resolveSalesReportView($filteringByBranch);
+
+        // A branch was asked for but could not be honoured: the view may be missing,
+        // or (for other company groups) it may exist yet carry no branch column.
+        // Service V_SALES_REPORT_TMP does expose TSLO_BRANCH -- its POS leg derives
+        // it at query time from the creating user's users.branch
+        // (LEFT JOIN users u ON tp.created_by = u.nick_name) -- so branch filtering
+        // applies there too. When it genuinely cannot be applied, say so rather than
+        // showing every branch as if the filter had applied.
+        $branchFilterApplied = $filteringByBranch
+            && $branch !== ''
+            && $reportView === $this->salesReportBranchView
+            && $this->salesReportViewHasBranchColumn($reportView);
+
+        // Show a Cabang column whenever the view can supply a branch code. Branch
+        // names are resolved once below rather than per row.
+        $showBranchColumn = $this->salesReportViewHasBranchColumn($reportView);
+
+        // Branch-major when the user picked "Semua Cabang": one bucket per branch,
+        // so the blade can start each branch on a new page. When a single branch is
+        // filtered (or the view has no branch column) there is exactly one bucket
+        // under the '' key and the render is unchanged.
+        $groupByBranch = $showBranchColumn && !$branchFilterApplied;
+
+        $selectColumns = [
+            DB::raw("COALESCE(MITM_ITMCAT, '-') as MITM_ITMCAT"),
+            'MUSAGE_ALIAS',
+            'TSLO_SLOCD',
+            'MITM_ITMCD',
+            'MITM_ITMNM',
+            'TDLVORDDETA_DLVCD',
+            'TQUO_PROJECT_LOCATION',
+            'CSPK_PIC_AS',
+            'CSPK_PIC_NAME',
+            'MCUS_CUSNM',
+            'TSLODETA_ITMQT',
+            'totalTax',
+            'name',
+            'TSLODETA_PERIOD_FR',
+            'TSLODETA_PERIOD_TO',
+        ];
+
+        if ($showBranchColumn) {
+            // Only a branch-aware view carries this column.
+            $selectColumns[] = 'TSLO_BRANCH';
+        }
+
+        // code => name, for the Cabang column.
+        $branchNames = $showBranchColumn ? $this->salesReportBranchNames() : [];
 
         // Safety limit (optional)
         $maxRows = 10000; // sesuaikan
-        $rowCount = 0;
 
-        // return $q->count();
-        foreach ($q->cursor() as $rowObj) {
-            $rowCount++;
-            if ($rowCount > $maxRows)
-                break;
+        // The report's own view query costs seconds (measured ~12 s on a 400-day
+        // window, ~31 s on two years; on prod a one-month window was 22.1s before
+        // the pushdown), so it runs exactly ONCE and its rows are buffered.
+        // salesReportRowsForWindow() prefers the pushdown procedure on company DBs
+        // that have it and falls back to the view path otherwise; either way the
+        // buffer holds the same rows in the same render order. Attribution,
+        // allocation and the render loop below walk this one buffer; calling the
+        // query twice would pay it twice.
+        $buffer = $this->salesReportRowsForWindow(
+            $reportView,
+            $selectColumns,
+            "{$period['fdate']} 00:00:00",
+            "{$period['ldate']} 23:59:59",
+            $listCat,
+            $activeRole,
+            $branchFilterApplied,
+            $branch,
+            $maxRows
+        );
 
-            $row = (array) $rowObj;
+        // ==== Per-line discount (quotation snapshot), attributed in PHP ====
+        // Not joined into the query or the view: one quotation line fans out into
+        // many delivery rows, so a join would repeat the discount once per row and
+        // inflate the existing Jumlah/Pajak/Total. See SalesReportDiscountAllocator.
+        // The delivery history is looked up with the SAME filters, which is why they
+        // are forwarded rather than re-derived.
+        $discAt = $this->allocateSalesReportDiscounts($buffer, $period['fdate'], [
+            'listCat' => $listCat,
+            'activeRole' => $activeRole,
+            'branchFilterApplied' => $branchFilterApplied,
+            'branch' => $branch,
+        ]);
 
+        foreach ($buffer as $i => $row) {
             $cat = $row['MITM_ITMCAT'] ?? 'UNKNOWN';
             $usage = $row['MUSAGE_ALIAS'] ?? 'UNKNOWN';
+
+            // Branch bucket. '' keeps the pre-existing single-bucket behaviour.
+            $bKey = $groupByBranch ? (string) ($row['TSLO_BRANCH'] ?? '') : '';
+
+            if (!isset($meta[$bKey])) {
+                $meta[$bKey] = $emptyMeta();
+                $hasilTemp[$bKey] = ['BARU' => [], 'PERPANJANGAN' => []];
+            }
 
             $isPerpanjangan = str_contains((string) ($row['TSLO_SLOCD'] ?? ''), '-');
             $section = $isPerpanjangan ? 'PERPANJANGAN' : 'BARU';
@@ -912,53 +1190,107 @@ class ReceiveOrderController extends Controller
             $qty = (float) ($row['TSLODETA_ITMQT'] ?? 0);
             $tax = (float) ($row['totalTax'] ?? 0);
 
+            // SUM of that line's discounts, already applied on the quotation; 0 when
+            // the row maps to no line (or to an ambiguous one) and when DISCAMT is NULL.
+            $disc = (float) ($discAt[$i] ?? 0);
+
             // --- Meta: grand total ---
-            $meta[$section]['grand']['qty'] += $qty;
-            $meta[$section]['grand']['tax'] += $tax;
+            $meta[$bKey][$section]['grand']['qty'] += $qty;
+            $meta[$bKey][$section]['grand']['tax'] += $tax;
+            $meta[$bKey][$section]['grand']['disc'] += $disc;
+
+            // --- Meta: subtotal per cat (rollup of the per-usage rows below) ---
+            if (!isset($meta[$bKey]['catsub'][$section][$cat])) {
+                $meta[$bKey]['catsub'][$section][$cat] = ['qty' => 0, 'tax' => 0, 'disc' => 0, 'total' => 0, 'qty_fmt' => 'Rp 0', 'tax_fmt' => 'Rp 0', 'disc_fmt' => 'Rp 0', 'total_fmt' => 'Rp 0'];
+            }
+            $meta[$bKey]['catsub'][$section][$cat]['qty'] += $qty;
+            $meta[$bKey]['catsub'][$section][$cat]['tax'] += $tax;
+            $meta[$bKey]['catsub'][$section][$cat]['disc'] += $disc;
 
             // --- Meta: subtotal per cat+usage ---
-            if (!isset($meta['sub'][$section][$cat][$usage])) {
-                $meta['sub'][$section][$cat][$usage] = ['qty' => 0, 'tax' => 0, 'total' => 0, 'qty_fmt' => 'Rp 0', 'tax_fmt' => 'Rp 0', 'total_fmt' => 'Rp 0'];
+            if (!isset($meta[$bKey]['sub'][$section][$cat][$usage])) {
+                $meta[$bKey]['sub'][$section][$cat][$usage] = ['qty' => 0, 'tax' => 0, 'disc' => 0, 'total' => 0, 'qty_fmt' => 'Rp 0', 'tax_fmt' => 'Rp 0', 'disc_fmt' => 'Rp 0', 'total_fmt' => 'Rp 0'];
             }
-            $meta['sub'][$section][$cat][$usage]['qty'] += $qty;
-            $meta['sub'][$section][$cat][$usage]['tax'] += $tax;
+            $meta[$bKey]['sub'][$section][$cat][$usage]['qty'] += $qty;
+            $meta[$bKey]['sub'][$section][$cat][$usage]['tax'] += $tax;
+            $meta[$bKey]['sub'][$section][$cat][$usage]['disc'] += $disc;
 
             // --- Precompute formatting untuk view ---
+            $row['disc'] = $disc;
+            $row['disc_fmt'] = $this->rupiah($disc);
             $row['qty_fmt'] = $this->rupiah($qty);
             $row['tax_fmt'] = $this->rupiah($tax);
-            $row['total_fmt'] = $this->rupiah($qty + $tax);
+            $row['total'] = ($qty - $disc) + $tax;
+            $row['total_fmt'] = $this->rupiah($row['total']);
 
-            $row['period_fr_fmt'] = !empty($row['TSLODETA_PERIOD_FR'])
-                ? date('d M Y', strtotime($row['TSLODETA_PERIOD_FR']))
-                : '-';
+            $row['period_fr_fmt'] = \App\Support\Formatter::date($row['TSLODETA_PERIOD_FR'] ?? null);
 
-            $row['period_to_fmt'] = !empty($row['TSLODETA_PERIOD_TO'])
-                ? date('d M Y', strtotime($row['TSLODETA_PERIOD_TO']))
-                : '-';
+            $row['period_to_fmt'] = \App\Support\Formatter::date($row['TSLODETA_PERIOD_TO'] ?? null);
 
-            $row['driver_name'] = (($row['CSPK_PIC_AS'] ?? '') === 'DRIVER') ? ($row['CSPK_PIC_NAME'] ?? '') : '';
-            $row['operator_name'] = (($row['CSPK_PIC_AS'] ?? '') === 'OPERATOR') ? ($row['CSPK_PIC_NAME'] ?? '') : '';
+            $row['driver_name'] = C_SPK::isDriver($row['CSPK_PIC_AS'] ?? '') ? ($row['CSPK_PIC_NAME'] ?? '') : '';
+            $row['operator_name'] = C_SPK::isOperator($row['CSPK_PIC_AS'] ?? '') ? ($row['CSPK_PIC_NAME'] ?? '') : '';
+
+            // Cabang: prefer the branch name, fall back to the raw code so a branch
+            // missing from M_BRANCH still shows something rather than a blank cell.
+            if ($showBranchColumn) {
+                $code = (string) ($row['TSLO_BRANCH'] ?? '');
+                $row['branch_name'] = $code === ''
+                    ? ''
+                    : ($branchNames[$code] ?? $code);
+            }
 
             // --- Push ke hasil ---
-            $hasilTemp[$section][$cat][$usage][] = $row;
+            $hasilTemp[$bKey][$section][$cat][$usage][] = $row;
         }
 
-        // Finalize meta formatting
-        foreach (['BARU', 'PERPANJANGAN'] as $sec) {
-            $meta[$sec]['grand']['total'] = $meta[$sec]['grand']['qty'] + $meta[$sec]['grand']['tax'];
-            $meta[$sec]['grand']['qty_fmt'] = $this->rupiah($meta[$sec]['grand']['qty']);
-            $meta[$sec]['grand']['tax_fmt'] = $this->rupiah($meta[$sec]['grand']['tax']);
-            $meta[$sec]['grand']['total_fmt'] = $this->rupiah($meta[$sec]['grand']['total']);
+        // Finalize meta formatting, per branch bucket: every grand / category /
+        // usage subtotal is a per-branch figure, so the same pass runs per bucket.
+        foreach ($meta as $bKey => $bucket) {
+            foreach (['BARU', 'PERPANJANGAN'] as $sec) {
+                $meta[$bKey][$sec]['grand']['total'] = ($meta[$bKey][$sec]['grand']['qty'] - $meta[$bKey][$sec]['grand']['disc']) + $meta[$bKey][$sec]['grand']['tax'];
+                $meta[$bKey][$sec]['grand']['qty_fmt'] = $this->rupiah($meta[$bKey][$sec]['grand']['qty']);
+                $meta[$bKey][$sec]['grand']['tax_fmt'] = $this->rupiah($meta[$bKey][$sec]['grand']['tax']);
+                $meta[$bKey][$sec]['grand']['disc_fmt'] = $this->rupiah($meta[$bKey][$sec]['grand']['disc']);
+                $meta[$bKey][$sec]['grand']['total_fmt'] = $this->rupiah($meta[$bKey][$sec]['grand']['total']);
 
-            foreach (($meta['sub'][$sec] ?? []) as $cat => $usages) {
-                foreach ($usages as $usage => $st) {
-                    $total = ($st['qty'] ?? 0) + ($st['tax'] ?? 0);
-                    $meta['sub'][$sec][$cat][$usage]['total'] = $total;
-                    $meta['sub'][$sec][$cat][$usage]['qty_fmt'] = $this->rupiah((float) ($st['qty'] ?? 0));
-                    $meta['sub'][$sec][$cat][$usage]['tax_fmt'] = $this->rupiah((float) ($st['tax'] ?? 0));
-                    $meta['sub'][$sec][$cat][$usage]['total_fmt'] = $this->rupiah((float) $total);
+                foreach (($meta[$bKey]['catsub'][$sec] ?? []) as $cat => $cs) {
+                    $cst = (($cs['qty'] ?? 0) - ($cs['disc'] ?? 0)) + ($cs['tax'] ?? 0);
+                    $meta[$bKey]['catsub'][$sec][$cat]['total'] = $cst;
+                    $meta[$bKey]['catsub'][$sec][$cat]['qty_fmt'] = $this->rupiah((float) ($cs['qty'] ?? 0));
+                    $meta[$bKey]['catsub'][$sec][$cat]['tax_fmt'] = $this->rupiah((float) ($cs['tax'] ?? 0));
+                    $meta[$bKey]['catsub'][$sec][$cat]['disc_fmt'] = $this->rupiah((float) ($cs['disc'] ?? 0));
+                    $meta[$bKey]['catsub'][$sec][$cat]['total_fmt'] = $this->rupiah((float) $cst);
+                }
+
+                foreach (($meta[$bKey]['sub'][$sec] ?? []) as $cat => $usages) {
+                    foreach ($usages as $usage => $st) {
+                        $total = (($st['qty'] ?? 0) - ($st['disc'] ?? 0)) + ($st['tax'] ?? 0);
+                        $meta[$bKey]['sub'][$sec][$cat][$usage]['total'] = $total;
+                        $meta[$bKey]['sub'][$sec][$cat][$usage]['qty_fmt'] = $this->rupiah((float) ($st['qty'] ?? 0));
+                        $meta[$bKey]['sub'][$sec][$cat][$usage]['tax_fmt'] = $this->rupiah((float) ($st['tax'] ?? 0));
+                        $meta[$bKey]['sub'][$sec][$cat][$usage]['disc_fmt'] = $this->rupiah((float) ($st['disc'] ?? 0));
+                        $meta[$bKey]['sub'][$sec][$cat][$usage]['total_fmt'] = $this->rupiah((float) $total);
+                    }
                 }
             }
+        }
+
+        // Branch groups in ascending branch-code order, so page order is stable
+        // between renders. A bucket only exists when it holds at least one row, so
+        // an empty branch never produces an empty page.
+        ksort($hasilTemp);
+        ksort($meta);
+
+        $branchGroups = [];
+        foreach ($hasilTemp as $bKey => $sections) {
+            $bKey = (string) $bKey;
+            $branchGroups[] = [
+                'key' => $bKey,
+                'label' => !$groupByBranch ? ''
+                    : ($bKey === '' ? 'Tanpa Cabang' : trim(($branchNames[$bKey] ?? $bKey) . ' (' . $bKey . ')')),
+                'data' => $sections,
+                'meta' => $meta[$bKey] ?? $emptyMeta(),
+            ];
         }
 
         // Approval Setup
@@ -985,9 +1317,12 @@ class ReceiveOrderController extends Controller
         // PDF render
         $pdf = Pdf::setPaper('A4', 'portrait')
             ->loadView('pdf.salesReport', [
-                'data' => $hasilTemp,
-                'meta' => $meta,
-                'dateRange' => [$request->fdate, $request->ldate],
+                'branchGroups' => $branchGroups,
+                'groupByBranch' => $groupByBranch,
+                'dateRange' => [$period['fdate'], $period['ldate']],
+                'periodLabel' => $this->salesReportPeriodLabel($period),
+                'branchLabel' => $this->salesReportBranchLabel($branchFilterApplied, $branch),
+                'showBranchColumn' => $showBranchColumn ?? false,
                 'header' => $companyGroupData->name,
                 'subHeader' => 'SALES & RENTAL DIESEL GENSET - FORKLIF - TRAVOLAS - TRUK',
                 'addr' => $companyGroupData->address,
@@ -1010,12 +1345,295 @@ class ReceiveOrderController extends Controller
         return 'Rp ' . number_format($n, 0, ',', '.');
     }
 
+    /**
+     * The report's row query, without a date window and without a select list.
+     *
+     * Every filter that decides WHICH rows the report shows lives here, so the D-1
+     * history lookup (the same rows, an earlier window) cannot silently drift from
+     * what is on the page: an extra row counted as "delivered before" would release
+     * that much less discount in this period, and the two would disagree with no
+     * error anywhere.
+     *
+     * @param  array<int,string> $listCat
+     */
+    protected function salesReportRowsQuery(
+        string $view,
+        array $listCat,
+        array $activeRole,
+        bool $branchFilterApplied,
+        string $branch
+    ) {
+        return DB::connection($this->dedicatedConnection)
+            ->table($view)
+            ->when(!empty($listCat), function ($qq) use ($listCat) {
+                $qq->whereIn(DB::raw("COALESCE(MITM_ITMCAT, '-')"), $listCat);
+            })
+            ->when(!in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager']), function ($qq) {
+                $qq->where('created_by', Auth::user()->nick_name);
+            })
+            ->when($branchFilterApplied, function ($qq) use ($branch) {
+                $qq->where('TSLO_BRANCH', $branch);
+            });
+    }
+
+    /**
+     * Per-line discount for the buffered report rows: buffer position => amount.
+     *
+     * Two small keyed queries plus the pure allocation in
+     * {@see \App\Support\SalesReportDiscountAllocator}; the report's own view is
+     * neither changed nor joined. Returns [] (every row then prints Rp 0) if the
+     * prefetch fails, so a discount lookup can never take the report down.
+     *
+     * @param  array<int,array> $buffer  report rows in render order
+     * @param  string           $fdate   first day of the report period
+     * @param  array            $filters the report's own category / role / branch filters,
+     *                                   forwarded so the D-1 history counts the same rows
+     * @return array<int,float>
+     */
+    protected function allocateSalesReportDiscounts(array $buffer, string $fdate, array $filters): array
+    {
+        if (empty($buffer)) {
+            return [];
+        }
+
+        $slocds = [];
+        foreach ($buffer as $r) {
+            if (($r['TSLO_SLOCD'] ?? '') !== '') {
+                $slocds[(string) $r['TSLO_SLOCD']] = true;
+            }
+        }
+        $slocds = array_keys($slocds);
+
+        if (empty($slocds)) {
+            return [];
+        }
+
+        $ph = implode(',', array_fill(0, count($slocds), '?'));
+
+        try {
+            // P-A: the quotation LINE discount for every document in the buffer.
+            // TQUODETA_DISCAMT is already the line's summed-and-once-rounded
+            // discount, so nothing is summed here and TQUODETA_DISCDETAIL is
+            // deliberately not read.
+            //
+            // The pool is deliberately NOT keyed per document: one quotation is
+            // routinely delivered by several documents (25 share a single QUOCD on
+            // jatpt), so a per-document pool would hand every sibling the whole line
+            // discount - measured: one line's 3,780,000 came out as 49,140,000. The
+            // line id keys the pool, so the line's discount is split over all of its
+            // rows, wherever they are.
+            $qLines = DB::connection($this->dedicatedConnection)->select(
+                "SELECT h.TSLO_SLOCD AS slocd, h.TSLO_QUOCD AS quocd, d.id AS qid,
+                        d.TQUODETA_ITMCD AS qitm,
+                        COALESCE(d.TQUODETA_DISCAMT, 0) AS disc
+                   FROM T_SLOHEAD h
+                   JOIN T_QUODETA d
+                     ON d.TQUODETA_QUOCD = h.TSLO_QUOCD AND d.deleted_at IS NULL
+                  WHERE h.TSLO_SLOCD IN ($ph)",
+                $slocds
+            );
+
+            // lineKey => [qid => true]. More than one candidate means the document
+            // carries two quotation lines under the same item code, which is ambiguous
+            // -> the allocator leaves those rows at 0 rather than picking one.
+            $candidatesByKey = [];
+            $discByQid = [];
+            $discountedQuocds = [];
+
+            foreach ($qLines as $x) {
+                $candidatesByKey[SalesReportDiscountAllocator::lineKey($x->slocd, $x->qitm)][(int) $x->qid] = true;
+                $discByQid[(int) $x->qid] = (float) $x->disc;
+
+                if ((float) $x->disc > 0 && (string) $x->quocd !== '') {
+                    $discountedQuocds[(string) $x->quocd] = true;
+                }
+            }
+
+            // D-1 needs what each DISCOUNTED line already delivered in earlier periods.
+            // Two things make that cheap in practice:
+            //  - no discount at all (every live line today) -> the history is never
+            //    computed, so the plain report pays nothing for the fix;
+            //  - the history is fetched per QUOTATION, because a line delivered across
+            //    two months is delivered by DIFFERENT SLO documents; the buffer alone
+            //    holds only this period's.
+            // Only reached when a discount exists, and it stays read-only.
+            $historySlocds = [];
+            if ($discountedQuocds) {
+                $qph = implode(',', array_fill(0, count($discountedQuocds), '?'));
+                foreach (DB::connection($this->dedicatedConnection)->select(
+                    "SELECT TSLO_SLOCD AS slocd FROM T_SLOHEAD WHERE TSLO_QUOCD IN ($qph)",
+                    array_keys($discountedQuocds)
+                ) as $s) {
+                    $historySlocds[(string) $s->slocd] = true;
+                }
+            }
+
+            $extraSlocds = array_values(array_diff(array_keys($historySlocds), $slocds));
+
+            // The quotation lines of those SIBLING documents too, into the same maps.
+            // Without this the historical rows cannot be attributed at all - the
+            // candidate key is (document, item), and the sibling document is not one
+            // of the buffer's - which silently returned "delivered before = 0" for
+            // every line and released each period's whole delivery (caught by
+            // probe_cross_period.php: 21 monthly rows of Rp 6.000.000 each released
+            // their full amount instead of telescoping to the line's discount).
+            if ($extraSlocds) {
+                $eph = implode(',', array_fill(0, count($extraSlocds), '?'));
+
+                foreach (DB::connection($this->dedicatedConnection)->select(
+                    "SELECT h.TSLO_SLOCD AS slocd, d.id AS qid, d.TQUODETA_ITMCD AS qitm,
+                            COALESCE(d.TQUODETA_DISCAMT, 0) AS disc
+                       FROM T_SLOHEAD h
+                       JOIN T_QUODETA d
+                         ON d.TQUODETA_QUOCD = h.TSLO_QUOCD AND d.deleted_at IS NULL
+                      WHERE h.TSLO_SLOCD IN ($eph)",
+                    $extraSlocds
+                ) as $x) {
+                    $candidatesByKey[SalesReportDiscountAllocator::lineKey($x->slocd, $x->qitm)][(int) $x->qid] = true;
+                    $discByQid[(int) $x->qid] = (float) $x->disc;
+                }
+            }
+
+            // P-B: report row -> the ORDERED item code. The view exposes the ACTUAL
+            // code (M_ITM is joined on TDLVORDDETA_ITMCD_ACT), while the quotation
+            // line is stored under the ordered one. Covers the sibling documents too,
+            // so the historical rows can be attributed by the same key.
+            $allSlocds = array_values(array_unique(array_merge($slocds, $extraSlocds)));
+            $aph = implode(',', array_fill(0, count($allSlocds), '?'));
+
+            $dLines = DB::connection($this->dedicatedConnection)->select(
+                "SELECT TDLVORDDETA_SLOCD AS slocd, TDLVORDDETA_DLVCD AS dlvcd,
+                        TDLVORDDETA_ITMCD_ACT AS act, TDLVORDDETA_ITMCD AS ordered
+                   FROM T_DLVORDDETA
+                  WHERE TDLVORDDETA_SLOCD IN ($aph)",
+                $allSlocds
+            );
+
+            $orderedByKey = SalesReportDiscountAllocator::orderedByRowKey($dLines);
+
+            // P-D: amount each line delivered BEFORE this period, out of the same view
+            // with the same filters, grouped so the rows cross the wire summarised.
+            $deliveredBeforeByQid = [];
+
+            if ($historySlocds) {
+                $history = $this->salesReportRowsQuery(
+                    $this->resolveSalesReportView(false),
+                    $filters['listCat'],
+                    $filters['activeRole'],
+                    $filters['branchFilterApplied'],
+                    $filters['branch']
+                )
+                    ->whereIn('TSLO_SLOCD', $allSlocds)
+                    ->where('SLODET_DATE', '<', "{$fdate} 00:00:00")
+                    ->groupBy('TSLO_SLOCD', 'TDLVORDDETA_DLVCD', 'MITM_ITMCD')
+                    ->select(
+                        'TSLO_SLOCD as slocd',
+                        'TDLVORDDETA_DLVCD as dlvcd',
+                        'MITM_ITMCD as act',
+                        DB::raw('SUM(TSLODETA_ITMQT) as amt')
+                    )
+                    ->cursor();
+
+                $deliveredBeforeByQid = $this->attributeDeliveredAmounts(
+                    $history,
+                    $orderedByKey,
+                    $candidatesByKey
+                );
+            }
+        } catch (\Throwable $e) {
+            Log::warning('sales-report: discount prefetch failed, reporting Rp 0', [
+                'connection' => $this->dedicatedConnection,
+                'error' => $e->getMessage(),
+            ]);
+
+            return [];
+        }
+
+        $allocation = SalesReportDiscountAllocator::allocate(
+            $buffer,
+            $orderedByKey,
+            $candidatesByKey,
+            $discByQid,
+            $deliveredBeforeByQid
+        );
+
+        // The honest-but-quiet conditions, where a row legitimately has no discount
+        // to show. Logged so a silently dropped discount can be noticed instead of
+        // only ever reading "Rp 0".
+        if (! empty($allocation['carry'])) {
+            // D-1: the line has not delivered enough yet to release its whole
+            // discount. The remainder is carried forward and the later report
+            // periods release it as the delivery lands; nothing is printed for it
+            // here, because printing it would put Disc above Jumlah on these rows.
+            Log::warning('sales-report: line discount carried forward (not yet delivered)', [
+                'connection' => $this->dedicatedConnection,
+                'lines' => array_slice($allocation['carry'], 0, 10, true),
+                'count' => count($allocation['carry']),
+            ]);
+        }
+
+        if (! empty($allocation['ambiguous'])) {
+            Log::notice('sales-report: rows left at Rp 0 (ambiguous quotation line)', [
+                'connection' => $this->dedicatedConnection,
+                'documents' => $allocation['ambiguous'],
+            ]);
+        }
+
+        if (! empty($allocation['unmatched'])) {
+            Log::notice('sales-report: rows left at Rp 0 (no matching quotation line)', [
+                'connection' => $this->dedicatedConnection,
+                'documents' => $allocation['unmatched'],
+            ]);
+        }
+
+        return $allocation['disc'];
+    }
+
+    /**
+     * Amount delivered per quotation line from grouped report rows, attributed by
+     * exactly the allocator's rule: a row with no ordered code, or one matching more
+     * than one candidate line, belongs to no line and contributes to no total.
+     *
+     * @param  iterable                  $rows            objects carrying slocd/dlvcd/act/amt
+     * @param  array<string,string|null> $orderedByKey    from orderedByRowKey()
+     * @param  array<string,array>       $candidatesByKey lineKey() => [qid => true]
+     * @return array<int,float> qid => delivered amount
+     */
+    protected function attributeDeliveredAmounts(iterable $rows, array $orderedByKey, array $candidatesByKey): array
+    {
+        $byQid = [];
+
+        foreach ($rows as $h) {
+            $slocd = (string) $h->slocd;
+            $ordered = $orderedByKey[SalesReportDiscountAllocator::rowKey($slocd, $h->dlvcd, $h->act)] ?? null;
+
+            if ($ordered === null) {
+                continue;
+            }
+
+            $candidates = $candidatesByKey[SalesReportDiscountAllocator::lineKey($slocd, $ordered)] ?? [];
+
+            // Never a guess: ambiguous rows are left out, exactly as allocate() does.
+            if (count($candidates) !== 1) {
+                continue;
+            }
+
+            $qid = array_key_first($candidates);
+            $byQid[$qid] = ($byQid[$qid] ?? 0.0) + (float) $h->amt;
+        }
+
+        return $byQid;
+    }
+
 
     public function marketingReportByCust(Request $request)
     {
         set_time_limit(600);
 
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
 
         $allowedRoles = ['root', 'accounting', 'director', 'manager', 'general_manager', 'pos_adm'];
 

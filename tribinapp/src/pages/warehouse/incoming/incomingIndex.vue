@@ -158,16 +158,25 @@
                 </q-btn>
                 <q-btn
                   flat
+                  color="indigo"
+                  icon="picture_as_pdf"
+                  @click="onPrintDebitOrder(props.row.id)"
+                  dense
+                >
+                  <q-tooltip>Print Debit Order</q-tooltip>
+                </q-btn>
+                <q-btn
+                  flat
                   :color="props.row.bc.length == 0 ? 'grey' : 'green'"
                   icon="print"
-                  @click="onExportBarcode(props.row.bc)"
+                  @click="onPrintBarcode(props.row.bc)"
                   dense
                   :disable="props.row.bc.length == 0"
                 >
                   <q-tooltip>{{
                     props.row.bc.length == 0
                       ? "No Barcode has been created, please confirm first!"
-                      : "Barcode Export Excel"
+                      : "Print Barcode"
                   }}</q-tooltip>
                 </q-btn>
               </q-td>
@@ -185,7 +194,7 @@
 import { onMounted, ref } from "vue";
 import { api, api_web } from "boot/axios";
 import { useQuasar } from "quasar";
-import qz from "qz-tray";
+import { printLabel, RAW_QUEUE } from "boot/qz";
 
 import incomingCreate from "./incomingCreate.vue";
 import incomingConfirmDet from "./incomingConfirmDet.vue";
@@ -323,61 +332,13 @@ const onPrintBarcode = (data) => {
     persistent: true,
   }).onOk(async () => {
     loading.value = true;
-    if (qz.websocket.isActive()) {
-      qz.websocket.disconnect();
-    } else {
-      console.log("WebSocket connection is not active.");
+    try {
+      await printLabels(data);
+    } catch (e) {
+      notifyPrintError(e);
+    } finally {
+      loading.value = false;
     }
-
-    console.log(data)
-
-    qz.websocket.connect().then(async function () {
-      return qz.printers.find().then((dataPrinter) => {
-        console.log(dataPrinter);
-        let listPrinter = [];
-        for (let index = 0; index < dataPrinter.length; index++) {
-          listPrinter.push({
-            label: dataPrinter[index],
-            value: dataPrinter[index],
-          });
-        }
-
-        const getSavedPrinter = localStorage.getItem("printerLabel");
-
-        if (getSavedPrinter) {
-          printLabel(getSavedPrinter, response);
-          loading.value = false;
-        } else {
-          $q.dialog({
-            title: "Options",
-            message: "Choose printer Label:",
-            options: {
-              type: "radio",
-              model: "",
-              // inline: true
-              items: listPrinter,
-            },
-            cancel: true,
-            persistent: true,
-          }).onOk((datas) => {
-            $q.dialog({
-              title: "Confirmation",
-              message:
-                "Do you want save this printer ? next time printing will using this printer, won't be notified again.",
-              cancel: true,
-            })
-              .onOk(() => {
-                localStorage.setItem("printerLabel", datas, data);
-              })
-              .onDismiss(() => {
-                printLabel(datas, data);
-              });
-          });
-
-          loading.value = false;
-        }
-      });
-    });
   });
 };
 
@@ -396,52 +357,65 @@ const onPrintSJAmbil = async (val) => {
     })
     .catch((e) => {
       loading.value = false;
+      notifyPrintError(e);
     });
 }
 
-const printLabel = async (data, listData) => {
-  return qz.printers.find(data).then(async (printer) => {
-    let config = qz.configs.create(printer);
-
-    let zpl = [];
-    listData.map((valHeader) => {
-      if (valHeader) {
-        localStorage.setItem("printerLabel", data);
-        const commands = [
-          '\x1B\x40',        // Initialize the printer (ESC @)
-          '\x1B\x61\x01',    // Center align text (ESC a 1)
-          'Product Barcode\n', // Text to print
-          '\x1B\x61\x00',    // Left align text (ESC a 0)
-          '--------------------------------\n',
-          '\x1D\x6B\x6d',    // Command to print Code 128 barcode (GS k 73)
-          '\x0A',            // Barcode height (in dots)
-          valHeader.TRCVBC_BCCD,       // The barcode data (e.g., "1234567890")
-          '\x1D\x56\x00',    // Cut the paper (GS V 0)
-        ];
-
-        for (let index = 0; index < commands.length; index++) {
-          const element = commands[index];
-          zpl.push(element)
-        }
-      }
+const onPrintDebitOrder = async (id) => {
+  loading.value = true;
+  await api_web
+    .get(`receive/debitOrder/${btoa(String(id))}`, { responseType: "blob" })
+    .then((response) => {
+      loading.value = false;
+      const url = URL.createObjectURL(
+        new Blob([response.data], { type: "application/pdf" })
+      );
+      window.open(url, "_blank");
+    })
+    .catch((e) => {
+      loading.value = false;
+      notifyPrintError(e);
     });
+};
 
-    qz.print(config, [zpl])
-      .then(function () {
-        $q.notify({
-          message: "Printed successfully !!",
-          color: "green",
-          timeout: 5000,
-          onDismiss: () => {},
-        });
+// The print endpoints reject with a plain {message} body (e.g. a Surat Jalan Ambil
+// whose receipt has no date); surface that text, not axios' "Request failed".
+const notifyPrintError = (e) => {
+  $q.notify({
+    type: "negative",
+    message: `Print gagal: ${
+      e?.response?.data?.message || e?.message || e
+    }`,
+    timeout: 8000,
+  });
+};
 
-        for (let index = 0; index < zpl.length; index++) {}
+// One label per barcode code; each print reuses the open QZ session.
+// The item name comes from the row's own MITM_ITMNM column, never a substitute.
+const printLabels = async (listData) => {
+  const rows = (listData || []).filter((val) => val && val.TRCVBC_BCCD);
 
-        qz.websocket.disconnect();
-      })
-      .catch((e) => {
-        console.log(e);
-      });
+  if (!rows.length) {
+    throw new Error("Tidak ada barcode untuk dicetak");
+  }
+
+  const missing = rows.filter((val) => !String(val.MITM_ITMNM || "").trim());
+  if (missing.length) {
+    throw new Error(
+      `Nama item kosong untuk barcode ${missing
+        .map((val) => val.TRCVBC_BCCD)
+        .join(", ")}`
+    );
+  }
+
+  for (const val of rows) {
+    await printLabel({ payload: val.TRCVBC_BCCD, itemName: val.MITM_ITMNM });
+  }
+
+  $q.notify({
+    message: `${rows.length} label terkirim ke ${RAW_QUEUE}`,
+    color: "green",
+    timeout: 5000,
   });
 };
 

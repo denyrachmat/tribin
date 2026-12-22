@@ -23,12 +23,13 @@ use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use App\Traits\gencodeTraits;
 use App\Traits\taxesTraits;
+use App\Traits\DiscountScopingTraits;
 
 use Barryvdh\DomPDF\Facade\Pdf;
 
 class QuotationController extends Controller
 {
-    use gencodeTraits, taxesTraits;
+    use gencodeTraits, taxesTraits, DiscountScopingTraits;
     protected $fpdf;
     protected $dedicatedConnection;
 
@@ -36,7 +37,11 @@ class QuotationController extends Controller
     {
         date_default_timezone_set('Asia/Jakarta');
         $this->fpdf = new Fpdf;
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // PDF links (prefix PDF) carry an explicit base64 $conn so they may be
+        // opened without an active app session; never crash on a missing CGID.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
     public function index()
     {
@@ -343,6 +348,9 @@ class QuotationController extends Controller
         // return Auth::user();
 
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
 
         $RSTemp = $request->approval == '1'
             ? T_QUOHEAD::on($this->dedicatedConnection)
@@ -379,7 +387,7 @@ class QuotationController extends Controller
     {
         $documentNumber = base64_decode($request->id);
 
-        $RS = T_QUODETA::on($request->conn)->select(["T_QUODETA.id", "TQUODETA_ITMCD", "MITM_ITMNMREAL as MITM_ITMNM", DB::raw('CONCAT(MUSAGE_ALIAS, " (" ,MUSAGE_DESCRIPTION, ")") AS TQUODETA_USAGE_DESCRIPTION'), "TQUODETA_PRC", "TQUODETA_OPRPRC", "TQUODETA_MOBDEMOB", 'TQUODETA_ITMQT', 'TQUODETA_ELECTRICITY'])
+        $RS = T_QUODETA::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->select(["T_QUODETA.id", "TQUODETA_ITMCD", "MITM_ITMNMREAL as MITM_ITMNM", DB::raw('CONCAT(MUSAGE_ALIAS, " (" ,MUSAGE_DESCRIPTION, ")") AS TQUODETA_USAGE_DESCRIPTION'), "TQUODETA_PRC", "TQUODETA_OPRPRC", "TQUODETA_MOBDEMOB", 'TQUODETA_ITMQT', 'TQUODETA_ELECTRICITY'])
             ->leftJoin("M_ITM_GRP", function ($join) {
                 $join->on("TQUODETA_ITMCD", "=", "MITM_ITMNM")
                     ->on('TQUODETA_BRANCH', '=', 'MITM_BRANCH');
@@ -389,17 +397,17 @@ class QuotationController extends Controller
             ->where('TQUODETA_BRANCH', Auth::user()->branch)
             ->whereNull('T_QUODETA.deleted_at')->get();
 
-        $Conditions = T_QUOCOND::on($request->conn)->select(["id", "TQUOCOND_CONDI"])
+        $Conditions = T_QUOCOND::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->select(["id", "TQUOCOND_CONDI"])
             ->where('TQUOCOND_QUOCD', $documentNumber)
             ->where('TQUOCOND_BRANCH', Auth::user()->branch)
             ->whereNull('deleted_at')->get();
 
-        $RSHeader = T_QUOHEAD::on($request->conn)->select('TQUO_TYPE', 'TQUO_SERVTRANS_COST')
+        $RSHeader = T_QUOHEAD::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->select('TQUO_TYPE', 'TQUO_SERVTRANS_COST')
             ->where('TQUO_QUOCD', $documentNumber)
             ->where('TQUO_BRANCH', Auth::user()->branch)
             ->get();
 
-        $Histories = ApprovalHistory::on($request->conn)
+        $Histories = ApprovalHistory::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))
             ->where('code', $documentNumber)
             ->get();
 
@@ -473,6 +481,9 @@ class QuotationController extends Controller
         $dataTobeApproved = [];
         $dataApproved = [];
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['accounting', 'director', 'manager', 'general_manager'])) {
             # Query untuk data Quotation
             $RSDetail = DB::connection($this->dedicatedConnection)->table('T_QUODETA')
@@ -884,11 +895,14 @@ class QuotationController extends Controller
     function approve(Request $request)
     {
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         $documentNumber = base64_decode($request->id);
 
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {
 
-            $affectedRow = T_QUOHEAD::on($request->conn)
+            $affectedRow = T_QUOHEAD::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))
                 ->where('TQUO_QUOCD', $documentNumber)
                 ->where('TQUO_BRANCH', $request->TQUO_BRANCH)
                 ->whereNull('TQUO_APPRVBY')
@@ -897,7 +911,7 @@ class QuotationController extends Controller
                     'TQUO_APPRVDT' => date('Y-m-d H:i:s')
                 ]);
 
-            ApprovalHistory::on($request->conn)->create([
+            ApprovalHistory::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->create([
                 'created_by' => Auth::user()->nick_name,
                 'form' => 'QUOTATION',
                 'code' => $documentNumber,
@@ -916,9 +930,12 @@ class QuotationController extends Controller
 
     function reject(Request $request)
     {
-        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($request->conn);
+        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection));
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {
-            $affectedRow = T_QUOHEAD::on($request->conn)
+            $affectedRow = T_QUOHEAD::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))
                 ->where('TQUO_QUOCD', base64_decode($request->id))
                 ->where('TQUO_BRANCH', $request->TQUO_BRANCH)
                 ->update([
@@ -1012,9 +1029,12 @@ class QuotationController extends Controller
             return response()->json($validator->errors(), 406);
         }
 
-        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($request->conn);
+        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection));
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {
-            $affectedRow = T_QUOHEAD::on($request->conn)
+            $affectedRow = T_QUOHEAD::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))
                 ->where('TQUO_QUOCD', base64_decode($request->id))
                 ->where('TQUO_BRANCH', $request->TQUO_BRANCH)
                 ->update([
@@ -1436,7 +1456,11 @@ class QuotationController extends Controller
             'TQUODETA_MOBDEMOB',
             DB::raw('SUM(TQUODETA_ITMQT) AS TQUODETA_ITMQT'),
             'MITM_STKUOM',
-            'TQUODETA_ELECTRICITY'
+            'TQUODETA_ELECTRICITY',
+            // The discount SNAPSHOT taken at save time. Summed like PRC/ITMQT because
+            // the rows are grouped; all 5638 pre-existing rows are NULL, and the blade
+            // renders `?? 0` so a legacy quotation prints "Rp 0" rather than blank.
+            DB::raw('SUM(COALESCE(TQUODETA_DISCAMT, 0)) AS TQUODETA_DISCAMT')
         )
             ->leftJoin("M_ITM_GRP", function ($join) {
                 $join->on("TQUODETA_ITMCD", "=", "MITM_ITMNM")
@@ -1507,26 +1531,32 @@ class QuotationController extends Controller
         $getApproval = $this->getGencode(
             base64_encode('APPROVAL_SETUP'),
             base64_encode('quotation'),
-            empty($conn) ? $_COOKIE['CGID'] : base64_decode($conn)
+            empty($conn)
+                ? $_COOKIE['CGID']
+                : Crypt::encryptString(base64_decode($conn))
         );
 
         $hasilApproval = [];
-        foreach (json_decode($getApproval['MGECD_DESC'], true) as $key => $value) {
+        foreach (json_decode($getApproval['MGECD_DESC'] ?? '[]', true) ?: [] as $key => $value) {
+            $approverName = null;
+            if (!empty($value['isOwnApproval'])) {
+                $approverName = $User->name ?? null;
+            } elseif (!empty($value['isSupplierOrCustApproval'])) {
+                $approverName = $RSHeader->MCUS_CUSNM ?? null;
+            } elseif (!empty($value['username'])) {
+                $approverName = optional(User::where('id', $value['username'])->first())->name;
+            }
+
             $hasilApproval[] = [
-                'name' => $value['isOwnApproval']
-                    ? $User->name : (
-                        $value['isSupplierOrCustApproval']
-                        ? $RSHeader->MCUS_CUSNM
-                        : User::where('id', $value['username'])->first()->name
-                    ),
-                'remarks' => $value['remarks'],
+                'name' => $approverName ?? ($value['remarks'] ?? ''),
+                'remarks' => $value['remarks'] ?? '',
             ];
         }
 
         $taxes = $this->getTaxes($doc, $this->dedicatedConnection);
         $total = 0;
         foreach ($RSDetail as $key => $value) {
-            $total += $value['TQUODETA_PRC'] * $value['TQUODETA_ITMQT'];
+            $total += ($value['TQUODETA_PRC'] * $value['TQUODETA_ITMQT']) - ($value['TQUODETA_DISCAMT'] ?? 0);
         }
 
         $totalTax = 0;
@@ -1590,6 +1620,22 @@ class QuotationController extends Controller
         return ['quocode' => $newQuotationCode, 'maxline' => $LastLine];
     }
 
+    /**
+     * Identity of one DET line as the form re-sends it, so a re-save can match
+     * each incoming line to the snapshot already on record. Numbers are
+     * normalised through the same (float) cast the loop uses for gross, so
+     * '2' and 2.0 match; item stays a verbatim string (the form sends the NAME).
+     */
+    private function discLineKey($item, $usage, $price, $qty): string
+    {
+        return implode('|', [
+            (string) ($item ?? ''),
+            (string) $usage,
+            (string) ((float) ($price ?? 0)),
+            (string) ((float) ($qty ?? 0)),
+        ]);
+    }
+
     public function saveAPI(Request $request)
     {
         # data quotation header
@@ -1615,6 +1661,24 @@ class QuotationController extends Controller
             return response()->json($validator->errors(), 406);
         }
 
+        // Fail LOUDLY on a missing/unusable CGID. The constructor now maps a missing
+        // or '-' CGID to null (for session-less PDF links), and DB::connection(null)
+        // is not an error: it silently means "the default database". Every write
+        // below is ->on($this->dedicatedConnection), so without this guard a save
+        // with no company selected would land in the default database
+        // (jatpower_tribin_stage) instead of the chosen company's.
+        if (empty($this->dedicatedConnection) || $this->dedicatedConnection === '-') {
+            return response()->json([
+                'conn' => ['No company connection selected. Please pick a company and retry.'],
+            ], 422);
+        }
+
+        $quotationDiscountDisplay = [];
+        // Snapshot already ON RECORD per line, captured before the delete/recreate
+        // below wipes the detail rows. A quotation is an issued document: a line that
+        // already carries a non-null snapshot keeps it across a re-save.
+        $priorDiscounts = [];
+
         if (!empty($request->TQUO_QUOCD)) {
             $dataHeader = T_QUOHEAD::on($this->dedicatedConnection)
                 ->where('TQUO_QUOCD', $request->TQUO_QUOCD)
@@ -1630,6 +1694,24 @@ class QuotationController extends Controller
                         'TQUO_REJCTDT' => null,
                         'TQUO_REJCTBY' => null
                     ]);
+            }
+
+            // Read the snapshots ON RECORD before the rows are wiped, kept as a FIFO
+            // queue per line identity (item, usage, price, qty) so duplicate
+            // identical lines re-save in their own order.
+            foreach (T_QUODETA::on($this->dedicatedConnection)
+                ->where('TQUODETA_QUOCD', $request->TQUO_QUOCD)
+                ->orderBy('id')
+                ->get(['TQUODETA_ITMCD', 'TQUODETA_USAGE', 'TQUODETA_PRC', 'TQUODETA_ITMQT', 'TQUODETA_DISCAMT', 'TQUODETA_DISCDETAIL']) as $prior) {
+                $priorDiscounts[$this->discLineKey(
+                    $prior->TQUODETA_ITMCD,
+                    $prior->TQUODETA_USAGE,
+                    $prior->TQUODETA_PRC,
+                    $prior->TQUODETA_ITMQT
+                )][] = [
+                    'discamt' => $prior->TQUODETA_DISCAMT,
+                    'discdetail' => $prior->TQUODETA_DISCDETAIL,
+                ];
             }
 
             T_QUODETA::on($this->dedicatedConnection)->where(
@@ -1674,7 +1756,107 @@ class QuotationController extends Controller
 
         T_QUODETA::on($this->dedicatedConnection)->where('TQUODETA_QUOCD', $newQuotationCode['quocode'])->delete();
         $getTotalAmnt = 0;
+        $quotationDiscountDisplay = [];
+        // Branch-scoped discount rows must be filtered by the session branch
+        // (SetActiveBranch normalises and re-validates it every request); passing
+        // nothing makes discResolveForLine's branch filter a silent no-op.
+        $discBranch = Auth::user()->branch ?: null;
+
+        // Validate every line's override BEFORE writing anything: the loop below
+        // deletes-then-recreates the detail rows, so bailing out mid-loop would leave
+        // a half-written quotation.
         foreach ($request->DET as $key => $value) {
+            if (!array_key_exists('discamt', $value) || $value['discamt'] === null || $value['discamt'] === '') {
+                continue; // no override: the resolved snapshot applies
+            }
+            $gross = (float) $value['price'] * (float) $value['qty'];
+            $bad = null;
+            if (!is_numeric($value['discamt'])) {
+                $bad = 'discount must be a number.';
+            } elseif ((float) $value['discamt'] < 0) {
+                $bad = 'discount cannot be negative.';
+            } elseif (round((float) $value['discamt'], 2) > $gross) {
+                $bad = "discount cannot exceed the line gross ({$gross}).";
+            }
+            if ($bad !== null) {
+                return response()->json([
+                    'DET' => ['Line ' . ($key + 1) . ': ' . $bad],
+                ], 422);
+            }
+        }
+
+        foreach ($request->DET as $key => $value) {
+            $gross = (float) $value['price'] * (float) $value['qty'];
+
+            // SNAPSHOT the discount for this line: read the masters NOW and copy the
+            // result onto the row, so a later edit to M_DISC / M_CUS_DISC /
+            // M_DISC_ITEMCAT cannot change an already-issued quotation.
+            $snapshot = $this->discSnapshotForLine(
+                $this->dedicatedConnection,
+                (string) $request->TQUO_CUSCD,
+                $value['item'] ?? null,
+                $gross,
+                $discBranch
+            );
+
+            $discAmt = $snapshot['amount'];
+            $discDetail = $snapshot['detail'];
+
+            // A per-line OVERRIDE wins: the salesperson confirmed this figure on
+            // screen, so that is what the document must show. (Shape already checked
+            // in the pre-pass above.)
+            //
+            // The prior-snapshot slot for this line is consumed REGARDLESS: the
+            // queue is positional (one slot per stored row in id order), and an
+            // overridden line still occupies its position. Consuming only on the
+            // no-key branch would shift every later line onto the wrong slot.
+            $lineKey = $this->discLineKey($value['item'] ?? null, $value['usage'] ?? null, $value['price'] ?? null, $value['qty'] ?? null);
+            $prior = (!empty($request->TQUO_QUOCD) && !empty($priorDiscounts[$lineKey]))
+                ? array_shift($priorDiscounts[$lineKey])
+                : null;
+
+            if (array_key_exists('discamt', $value) && $value['discamt'] !== null && $value['discamt'] !== '') {
+                $override = round((float) $value['discamt'], 2);
+
+                if (abs($override - $snapshot['amount']) > 0.005) {
+                    // Replace the parts with a single MANUAL entry that keeps the
+                    // engine's figure alongside the override, so the stored document
+                    // explains both what was offered and what was given.
+                    $discDetail = [[
+                        'code' => 'MANUAL',
+                        'src' => 'USER',
+                        'type' => 'AMOUNT',
+                        'value' => $override,
+                        'amount' => $override,
+                        'override' => true,
+                        'resolved_amount' => $snapshot['amount'],
+                        'resolved_detail' => $snapshot['detail'],
+                    ]];
+                }
+
+                $discAmt = $override;
+            } elseif (!empty($request->TQUO_QUOCD)) {
+                // Re-save WITHOUT an explicit discamt: this line already exists on
+                // record, so keep its snapshot. An absent key means "the caller has
+                // nothing new to say about this line" on an edit - not "re-resolve
+                // from the live masters". Without this, reopening an issued
+                // quotation and pressing OK silently replaces a negotiated MANUAL
+                // override (or an auto-applied figure) with whatever the masters
+                // say today.
+                //
+                // A line the masters have genuinely never seen still resolves above
+                // (legacy rows carry NULL, and a NULL prior is skipped here); only a
+                // non-null snapshot on record is preserved. New documents have no
+                // TQUO_QUOCD on the request, so they always take the fresh snapshot.
+                if ($prior !== null && $prior['discamt'] !== null) {
+                    $discAmt = round((float) $prior['discamt'], 2);
+                    $decoded = is_string($prior['discdetail'])
+                        ? json_decode($prior['discdetail'], true)
+                        : $prior['discdetail'];
+                    $discDetail = is_array($decoded) ? $decoded : [];
+                }
+            }
+
             T_QUODETA::on($this->dedicatedConnection)->create([
                 'TQUODETA_QUOCD' => $newQuotationCode['quocode'],
                 'TQUODETA_ITMCD' => $value['item'],
@@ -1685,11 +1867,32 @@ class QuotationController extends Controller
                 'TQUODETA_OPRPRC' => 0,
                 'TQUODETA_MOBDEMOB' => 0,
                 'TQUODETA_ELECTRICITY' => $value['electric'],
+                // The snapshot. NULL would mean "no discount was ever computed";
+                // 0 means "computed, nothing applied" (a cleared line).
+                'TQUODETA_DISCAMT' => $discAmt,
+                // Never a reference to M_DISC: the applied rates themselves.
+                'TQUODETA_DISCDETAIL' => empty($discDetail)
+                    ? null
+                    : json_encode($discDetail, JSON_UNESCAPED_UNICODE),
                 'created_by' => Auth::user()->nick_name,
                 // 'created_at' => date('Y-m-d H:i:s'),
                 'TQUODETA_BRANCH' => Auth::user()->branch
             ]);
 
+            // Report the snapshot back so a caller can show what was stored. Net is
+            // DERIVED, never stored and never read from a column:
+            //   net = (TQUODETA_PRC * TQUODETA_ITMQT) - TQUODETA_DISCAMT
+            $quotationDiscountDisplay[] = [
+                'item' => $value['item'],
+                'gross' => $gross,
+                'discamt' => $discAmt,
+                'discdetail' => $discDetail,
+                'net' => round($gross - $discAmt, 2),
+                'rounding' => $snapshot['rounding'],
+            ];
+
+            // NOTE: the tax base stays GROSS on purpose. Whether it becomes net is an
+            // open owner decision (see the report card); do not change it silently.
             $getTotalAmnt += $value['price'] * $value['qty'];
         }
 
@@ -1715,7 +1918,10 @@ class QuotationController extends Controller
         }
 
         return [
-            'msg' => 'OK'
+            'msg' => 'OK',
+            // What was snapshotted per line. net here is derived for display only -
+            // it is NOT stored anywhere.
+            'discount' => $quotationDiscountDisplay,
         ];
     }
 

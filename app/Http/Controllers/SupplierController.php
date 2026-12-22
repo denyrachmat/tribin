@@ -18,13 +18,19 @@ class SupplierController extends Controller
 
     public function __construct()
     {
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     public function importFromAnotherCompany(Request $request)
     {
+        $from = \App\Support\CompanyConnection::conn($request->fromConnection, $this->dedicatedConnection);
         $currentDBName = DB::connection($this->dedicatedConnection)->getDatabaseName();
-        $RS = DB::connection($request->fromConnection)->table('M_SUP AS A')
+        $RS = DB::connection($from)->table('M_SUP AS A')
             ->select('A.*')
             ->leftJoin($currentDBName . '.M_SUP AS B', 'A.MSUP_SUPCD', '=', 'B.MSUP_SUPCD')
             ->where('A.MSUP_BRANCH',  Auth::user()->branch)

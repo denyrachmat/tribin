@@ -11,6 +11,7 @@ use App\Http\Controllers\ConditionController;
 use App\Http\Controllers\CustomerController;
 use App\Http\Controllers\DeliveryController;
 use App\Http\Controllers\DistancePriceController;
+use App\Http\Controllers\SolarPriceController;
 use App\Http\Controllers\HomeController;
 use App\Http\Controllers\InventoryController;
 use App\Http\Controllers\InvoiceController;
@@ -46,8 +47,11 @@ use App\Http\Controllers\transferRequestController;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Config;
 use App\Http\Controllers\gencodeController;
+use App\Http\Controllers\ApprovalHistoryController;
+use App\Http\Controllers\ItemMappingController;
 use App\Http\Controllers\TaxController;
 use App\Http\Controllers\DiscController;
+use App\Http\Controllers\DiscountController;
 use App\Http\Controllers\PriceBuyController;
 
 /*
@@ -113,6 +117,7 @@ Route::group(['middleware' => 'cors'], function () {
             Route::put('management-form/{id}', [CompanyGroupController::class, 'updateBranch']);
             Route::get('', [CompanyGroupController::class, 'search']);
             Route::post('', [CompanyGroupController::class, 'save']);
+            Route::put('{id}/tax', [CompanyGroupController::class, 'updateTax']);
             Route::put('{id}', [CompanyGroupController::class, 'update']);
             Route::get('access/{id}', [CompanyGroupController::class, 'loadByNickName']);
             Route::post('access', [CompanyGroupController::class, 'saveAccess']);
@@ -145,6 +150,15 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('', [DistancePriceController::class, 'search']);
             Route::post('', [DistancePriceController::class, 'simpan']);
             Route::put('{id}', [DistancePriceController::class, 'update']);
+        });
+
+        # Terkait Harga Solar per Liter
+        Route::prefix('solar-price')->group(function () {
+            Route::get('form', [SolarPriceController::class, 'index']);
+            Route::post('import', [SolarPriceController::class, 'importFromAnotherCompany']);
+            Route::get('', [SolarPriceController::class, 'search']);
+            Route::post('', [SolarPriceController::class, 'simpan']);
+            Route::put('{id}', [SolarPriceController::class, 'update']);
         });
 
         # Terkait SPK , Surat Perintah Kerja
@@ -221,6 +235,7 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('getLatestItemServiceCode', [ItemController::class, 'getLatestItemServiceCode']);
             Route::get('deleteItem/{id}', [ItemController::class, 'deleteItem']);
             Route::post('bulkDeleteItem', [ItemController::class, 'bulkDelete']);
+            Route::post('restoreItem', [ItemController::class, 'restoreItem']);
             Route::post('exportExcel', [ItemController::class, 'exportExcel']);
         });
 
@@ -230,6 +245,20 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('form', [locationController::class, 'index']);
             Route::post('searchAPI', [locationController::class, 'searchAPI']);
             Route::post('searchAPI/{cg}', [locationController::class, 'searchAPIByCG']);
+        });
+
+        # Terkait Item Mapping Master
+        Route::prefix('item-mapping')->group(function () {
+            Route::get('form', [ItemMappingController::class, 'index']);
+            Route::get('companies', [ItemMappingController::class, 'companies']);
+            Route::get('branches', [ItemMappingController::class, 'branches']);
+            Route::get('items', [ItemMappingController::class, 'items']);
+            Route::get('locations', [ItemMappingController::class, 'locations']);
+            Route::get('roles', [ItemMappingController::class, 'roles']);
+            Route::get('', [ItemMappingController::class, 'search']);
+            Route::post('', [ItemMappingController::class, 'simpan']);
+            Route::put('{id}', [ItemMappingController::class, 'update']);
+            Route::delete('{id}', [ItemMappingController::class, 'delete']);
         });
 
         # Terkait Customer Master
@@ -252,6 +281,11 @@ Route::group(['middleware' => 'cors'], function () {
         #Terkait Approval
         Route::prefix('approval')->group(function () {
             Route::get('notifications', [HomeController::class, 'notifications']);
+
+            # Shared approval history (append-only event log)
+            Route::get('history/form', [ApprovalHistoryController::class, 'historyPage']);
+            Route::get('history', [ApprovalHistoryController::class, 'timeline']);
+            Route::get('history/recent', [ApprovalHistoryController::class, 'recent']);
             Route::get('notifications/top-user', [HomeController::class, 'TopUserNotifications']);
             Route::get('notificationsAPI/top-user', [HomeController::class, 'newDirNotif']);
             Route::get('quotation', [QuotationController::class, 'notifications']);
@@ -296,7 +330,9 @@ Route::group(['middleware' => 'cors'], function () {
             Route::put('items-actual/{id}', [DeliveryController::class, 'updateDODetailActual']);
             Route::post('', [DeliveryController::class, 'save']);
             Route::post('searchAPI', [DeliveryController::class, 'searchAPI']);
-            Route::get('getDetailAPI/{id}', [DeliveryController::class, 'getDetailAPI']);
+            // The document number itself carries a suffix separator ('SP-26-0897/7'), so this
+            // segment must swallow slashes -- {id} alone stops at the first '/' and 404s.
+            Route::get('getDetailAPI/{id}', [DeliveryController::class, 'getDetailAPI'])->where('id', '.*');
             Route::get('', [DeliveryController::class, 'search']);
             Route::put('{id}', [DeliveryController::class, 'update']);
             Route::get('document/{id}', [DeliveryController::class, 'loadByDocument']);
@@ -305,6 +341,7 @@ Route::group(['middleware' => 'cors'], function () {
             Route::delete('accessory-items/{id}', [DeliveryController::class, 'deleteAccessoryById']);
             Route::put('accessory-items/{id}', [DeliveryController::class, 'updateAccessoryById']);
             Route::get('unreturned', [DeliveryController::class, 'unreturnedItem']);
+            Route::get('family-docs/{id}', [DeliveryController::class, 'familyDocs']);
 
             Route::delete('{id}', [DeliveryController::class, 'delete']);
         });
@@ -327,6 +364,8 @@ Route::group(['middleware' => 'cors'], function () {
 
             Route::get('cekInv', [InvoiceController::class, 'cekKwitansiNo']);
 
+            Route::get('cancel-docs/{id}', [InvoiceController::class, 'cancelDocs']);
+
             Route::delete('{id}', [InvoiceController::class, 'cancelInvoice']);
 
             Route::post('getDataDetailByDoc', [InvoiceController::class, 'getDetailDatabyDlvcd']);
@@ -344,6 +383,10 @@ Route::group(['middleware' => 'cors'], function () {
             Route::delete('itemsAPI/{id}', [ReceiveOrderController::class, 'deleteByID']);
             Route::get('salesReportForm', [ReceiveOrderController::class, 'salesReportForm']);
             Route::get('salesReportByCustForm', [ReceiveOrderController::class, 'salesReportByCustForm']);
+
+            # Sales Report with month picker + branch filter (reads V_SALES_REPORT_TMP when filtering)
+            Route::get('monthlySalesReportForm', [ReceiveOrderController::class, 'monthlySalesReportForm']);
+            Route::get('salesReportBranchOptions', [ReceiveOrderController::class, 'salesReportBranchOptions']);
 
             Route::post('marketingReport', [ReceiveOrderController::class, 'marketingReport']);
             Route::post('marketingReportByCustomer', [ReceiveOrderController::class, 'marketingReportByCust']);
@@ -398,6 +441,8 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('quotation', [QuotationController::class, 'formReport']);
             Route::get('received-order', [ReceiveOrderController::class, 'formReport']);
             Route::get('maintenance-schedule', [MaintenanceController::class, 'formReport']);
+            Route::get('form-return', [DeliveryController::class, 'formReturnForm']);
+            Route::get('form-return-options', [DeliveryController::class, 'formReturnOptions']);
         });
 
         Route::prefix('report')->group(function () {
@@ -406,6 +451,9 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('received-order', [ReceiveOrderController::class, 'report']);
             Route::get('stock-status', [InventoryController::class, 'report']);
             Route::get('stock-ledger', [InventoryController::class, 'reportLedger']);
+            // No. DO Return can carry a '/' suffix separator ('SP-26-0897/7'), so the
+            // segment must swallow slashes -- {doc} alone stops at the first '/' and 404s.
+            Route::get('formReturn/{doc}', [DeliveryController::class, 'formReturn'])->where('doc', '.*');
         });
 
         # Terkait Rejection
@@ -484,6 +532,12 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('', [ReceiveOrderController::class, 'searchDraft']);
         });
 
+        # Branch the signed-in user works in (multi-branch accounts)
+        Route::prefix('active-branch')->group(function () {
+            Route::get('options', [BranchController::class, 'options']);
+            Route::post('set', [BranchController::class, 'setActive']);
+        });
+
         # Terkait Branch
         Route::prefix('branch')->group(function () {
             Route::get('form', [BranchController::class, 'index']);
@@ -507,10 +561,31 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('ledger', [InventoryController::class, 'stockLedger']);
             Route::get('transferLocForm', [InventoryController::class, 'transferLocForm']);
             Route::post('transferLoc', [InventoryController::class, 'transferLoc']);
+            Route::post('previewTransferBarcodes', [InventoryController::class, 'previewTransferBarcodes']);
             Route::post('saveTransferLocDraft', [InventoryController::class, 'saveTransferLocDraft']);
             Route::post('printHandoverPDF', [InventoryController::class, 'printHandoverPDF']);
             Route::get('uploadStockTakeView', [InventoryController::class, 'uploadStockTakeView']);
             Route::post('uploadStockTake', [InventoryController::class, 'uploadStockTake']);
+
+            # Stock take approval gate
+            Route::get('stockTakeApproval/form', [InventoryController::class, 'stockTakeApprovalPage']);
+            Route::get('stockTakePending', [InventoryController::class, 'stockTakePending']);
+            Route::post('stockTakeApprovalDetail', [InventoryController::class, 'stockTakeApprovalDetail']);
+            Route::post('stockTakeApprove', [InventoryController::class, 'stockTakeApprove']);
+            Route::post('stockTakeReject', [InventoryController::class, 'stockTakeReject']);
+
+            # Stock adjustment (single-item, gated)
+            Route::get('stockAdjustment/form', [InventoryController::class, 'stockAdjustmentForm']);
+            Route::get('stockAdjustment/items', [InventoryController::class, 'stockAdjustmentItems']);
+            Route::get('stockAdjustment/locations', [InventoryController::class, 'stockAdjustmentLocations']);
+            Route::get('stockAdjustment/stock', [InventoryController::class, 'stockAdjustmentStock']);
+            Route::post('stockAdjustment/save', [InventoryController::class, 'stockAdjustmentSave']);
+            Route::get('stockAdjustmentApproval/form', [InventoryController::class, 'stockAdjustmentApprovalPage']);
+            Route::get('stockAdjustmentPending', [InventoryController::class, 'stockAdjustmentPending']);
+            Route::post('stockAdjustmentApprovalDetail', [InventoryController::class, 'stockAdjustmentApprovalDetail']);
+            Route::post('stockAdjustmentApprove', [InventoryController::class, 'stockAdjustmentApprove']);
+            Route::post('stockAdjustmentReject', [InventoryController::class, 'stockAdjustmentReject']);
+
             Route::get('downloadStockTakeTemplate', [InventoryController::class, 'downloadStockTakeTemplate']);
             Route::get('stockTakeProgress', [InventoryController::class, 'stockTakeProgress']);
             Route::get('stockTakeHeaderId', [InventoryController::class, 'stockTakeHeaderId']);
@@ -548,6 +623,8 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('checkLastBarcode', [ReceiveController::class, 'checkLastBarcode']);
             Route::get('checkLastBarcode/{id}', [ReceiveController::class, 'checkLastBarcode']);
             Route::post('saveDirectBarcode', [ReceiveController::class, 'saveDirectBarcode']);
+            Route::get('unbarcodedSourcePools', [ReceiveController::class, 'unbarcodedSourcePools']);
+            Route::get('debitOrder/{id}', [ReceiveController::class, 'debitOrder']);
         });
 
         Route::resource('receiveBarcode', ReceiveBarcodeController::class);
@@ -592,6 +669,7 @@ Route::group(['middleware' => 'cors'], function () {
             Route::post('exportGLReport', [AccountingIFController::class, 'exportGLReport']);
             Route::post('exportJournalReport', [AccountingIFController::class, 'exportJournalReport']);
             Route::post('searchAPI', [AccountingIFController::class, 'searchAPI']);
+            Route::get('feature-list', [AccountingIFController::class, 'featureList']);
             Route::get('submitClosing/{date}', [AccountingIFController::class, 'submitClosing']);
 
             Route::resource('journals', AccountingJournalController::class);
@@ -688,6 +766,21 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('listTaxes', [TaxController::class, 'listTaxes']);
         });
         Route::resource('disc', DiscController::class);
+        Route::prefix('disc')->group(function () {
+            Route::post('searchAPI', [DiscController::class, 'searchAPI']);
+        });
+
+        # Discount attachment: per customer and per item category
+        Route::prefix('discount')->group(function () {
+            Route::get('customer/form', [DiscountController::class, 'customerForm']);
+            Route::get('item-category/form', [DiscountController::class, 'itemCategoryForm']);
+            Route::post('catalogue', [DiscountController::class, 'catalogue']);
+            Route::post('customer/list', [DiscountController::class, 'customerList']);
+            Route::post('customer/save', [DiscountController::class, 'customerSave']);
+            Route::post('item-category/list', [DiscountController::class, 'itemCategoryList']);
+            Route::post('item-category/save', [DiscountController::class, 'itemCategorySave']);
+            Route::post('preview-line', [DiscountController::class, 'previewLine']);
+        });
 
         Route::resource('price', PriceBuyController::class);
         Route::prefix('price')->group(function () {

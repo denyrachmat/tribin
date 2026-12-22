@@ -31,14 +31,14 @@ class gencodeController extends Controller
 
         $hasil = [];
         if (!empty($data) && count($data) > 0) {
-            $parental = function($data, $cg) use (&$parental) {
+            $parental = function($data, $cg) use (&$parental, $branch) {
                 $parent = [
                     'idx'  => $data['id'],
                     'code' => $data['MGECD_VALUE'],
                     'desc' => $data['MGECD_DESC'],
                     'desc2' => $data['MGECD_DESC2'],
                     'desc3' => $data['MGECD_DESC3'],
-                    'data' => $this->getGencode(base64_encode($data['MGECD_VALUE']), '', $cg),
+                    'data' => $this->getGencode(base64_encode($data['MGECD_VALUE']), '', $cg, $branch),
                 ];
 
                 if (isset($data['children']) && is_array($data['children'])) {
@@ -57,7 +57,7 @@ class gencodeController extends Controller
                     'desc' => $item['MGECD_DESC'],
                     'desc2' => $item['MGECD_DESC2'],
                     'desc3' => $item['MGECD_DESC3'],
-                    'data' => $this->getGencode(base64_encode($item['MGECD_VALUE']), '', $request->cg),
+                    'data' => $this->getGencode(base64_encode($item['MGECD_VALUE']), '', $request->cg, $branch),
                 ];
 
                 if ($request->has('includeChild')) {
@@ -147,14 +147,19 @@ class gencodeController extends Controller
 
             // Simpan data detail untuk setiap kode
 
-            $cekData = M_GENCODE::where('MGECD_CODE', 'like', $gencodeItem['code'] . '%')->count();
-
-            if ($cekData > 0) {
-                M_GENCODE::where('MGECD_CODE', 'like', $gencodeItem['code'] . '%')
-                    ->where('MGECD_CG', isset($request->cg) ? Crypt::decryptString($request->cg) : null)
-                    ->where('MGECD_BRANCH', $request->branch ?? null)
-                    ->delete();
-            }
+            // Idempotent save: the detail family is replaced wholesale.
+            // Legacy rows live with MGECD_BRANCH IS NULL, so a branch save must
+            // clear them too, otherwise the same family is re-inserted and doubles.
+            $branch = $request->branch ?? null;
+            M_GENCODE::where('MGECD_CODE', 'like', $gencodeItem['code'] . '_%')
+                ->where('MGECD_CG', isset($request->cg) ? Crypt::decryptString($request->cg) : null)
+                ->where(function ($q) use ($branch) {
+                    $q->whereNull('MGECD_BRANCH');
+                    if ($branch !== null) {
+                        $q->orWhere('MGECD_BRANCH', $branch);
+                    }
+                })
+                ->delete();
 
             foreach ($gencodeItem['data'] as $index => $value) {
                 $hasil[$gencodeItem['code']][] = M_GENCODE::create([

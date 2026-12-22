@@ -210,12 +210,85 @@ onMounted(() => {
   }
 });
 
+const snakeKey = (name) =>
+  String(name ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_|_$/g, "");
+
+// Forms arrive as a tree (GENCODE parent/children), so the form a descriptor
+// points at must be searched recursively.
+const findFormById = (list, id) => {
+  for (const f of list || []) {
+    if (f.id === id) return f;
+    const hit = findFormById(f.children, id);
+    if (hit) return hit;
+  }
+  return null;
+};
+
+// A filter criterion may carry a nested descriptor
+// {method:"id", search_by, search_value:"2252"} that must be resolved against
+// the form the user actually filled in - PIC As -> 2252 -> pic_as -> "SUPIR".
+// getHREmployee skips non-scalar values, so an unresolved descriptor silently
+// disables the filter; resolve it to a scalar, or drop it.
+const resolveDescriptor = (d) => {
+  if (!d || typeof d !== "object") return "";
+  if (d.method !== "id") return "";
+  const target = findFormById(listForms.value, parseInt(d.search_value));
+  return target ? valueForm.value[snakeKey(target.name)] ?? "" : "";
+};
+
 const getDataforSelectAPI = async (optApi, searchValue) => {
   loadingAPI.value = true;
   try {
+    // GENCODE stores this url as an absolute production origin. Resolve only
+    // its path against the env-scoped api_web baseURL so staging calls staging
+    // (api_web baseURL comes from TRIBIN_ENV). Non-absolute urls pass through.
+    const url = /^https?:\/\//i.test(optApi.url || "")
+      ? new URL(optApi.url).pathname
+      : optApi.url;
+
+    // Typed search text must reach the backend as a SEPARATE scalar filter, so
+    // the server narrows the pool and not only the browser. The GENCODE
+    // descriptor filter is preserved verbatim - getHREmployee skips its nested
+    // object value and applies full_name LIKE %typed% (an allowlisted field).
+    const payload = { ...(optApi.data || {}) };
+
+    // Resolve every descriptor-valued filter entry to a scalar, dropping the
+    // ones with no selection so an empty PIC As does not send "" and collapse
+    // the whole pool.
+    if (payload.filter) {
+      const resolved = {};
+      for (const [field, criteria] of Object.entries(payload.filter)) {
+        const value = criteria?.value;
+        const isDescriptor =
+          value && typeof value === "object" && value.method === "id";
+        // Only descriptor-shaped values need resolving. A plain scalar filter
+        // is already valid and must pass through, otherwise the constraint is
+        // dropped silently.
+        if (!isDescriptor) {
+          resolved[field] = criteria;
+          continue;
+        }
+        // Descriptor with nothing selected yet -> no constraint at all.
+        const scalar = resolveDescriptor(value);
+        if (scalar) resolved[field] = { ...criteria, value: scalar };
+      }
+      payload.filter = resolved;
+    }
+
+    const typedSearch = String(searchValue ?? "").trim();
+    if (typedSearch) {
+      payload.filter = {
+        ...(payload.filter || {}),
+        full_name: { op: "like", value: typedSearch },
+      };
+    }
+
     const response = await api_web[optApi.method](
-      optApi.url,
-      optApi.data || {},
+      url,
+      payload,
       optApi.headers || {}
     );
 
@@ -236,14 +309,14 @@ const getDataforSelectAPI = async (optApi, searchValue) => {
 };
 
 const filterFn = (val, update, abort, formData) => {
-  // console.log('check inside', [val, update, abort, formData])
-  // if (formData.options.length > 0) {
-  //   // already loaded
-  //   update();
-  //   return;
-  // }
+  // Typed query drives a client-side substring match on the option label;
+  // the GENCODE filter descriptor only narrows the pool (e.g. PIC As -> role).
+  const typed = String(val ?? "")
+    .trim()
+    .toLowerCase();
+  const labelKey = "label";
 
-  getDataforSelectAPI(formData.apiOpt)
+  getDataforSelectAPI(formData.apiOpt, val)
     .then((data) => {
       // console.log('data for select API', data)
 
@@ -279,16 +352,28 @@ const filterFn = (val, update, abort, formData) => {
           valForFilter = selectedOption ? selectedOption.value : "";
         }
 
-        if (!valForFilter) {
+        if (!valForFilter && !typed) {
           $q.notify({
             type: "warning",
-            message: `Please input a value for ${filterOpt.field} before filtering.`,
+            message: `Please input a value for ${
+              filterOpt.field ?? formData.name
+            } before filtering.`,
           });
         }
 
-        data = data.filter((item) =>
-          item[filterOpt.search_by].includes(valForFilter)
-        );
+        if (valForFilter) {
+          data = data.filter((item) =>
+            String(item[filterOpt.search_by] ?? "").includes(valForFilter)
+          );
+        }
+
+        if (typed) {
+          data = data.filter((item) =>
+            String(item[labelKey] ?? "")
+              .toLowerCase()
+              .includes(typed)
+          );
+        }
       }
 
       formData.options = data;

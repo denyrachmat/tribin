@@ -79,8 +79,34 @@
               />
             </div>
           </div>
-          <div class="row q-gutter-sm">
-            <div class="col" v-for="(quo, idxQuo) in appr" :key="idxQuo">
+          <div class="row q-col-gutter-sm q-pt-sm">
+            <div class="col-12 col-md-6 col-lg-4" v-for="(quo, idxQuo) in appr" :key="idxQuo">
+              <q-card flat bordered :class="`sign-card ${signTone(quo)}`">
+                <q-card-section class="q-pb-none">
+                  <div class="row items-center no-wrap">
+                    <div class="col">
+                      <q-badge color="primary" :label="`Posisi ${idxQuo + 1}`" />
+                      <span class="q-ml-sm text-caption text-grey-7">{{ signRole(quo) }}</span>
+                    </div>
+                    <div class="col-auto">
+                      <q-btn flat dense icon="chevron_left" color="primary"
+                        :disable="idxQuo === 0"
+                        @click="moveSign(appr, idxQuo, -1)">
+                        <q-tooltip>Geser ke kiri</q-tooltip>
+                      </q-btn>
+                      <q-btn flat dense icon="chevron_right" color="primary"
+                        :disable="idxQuo === appr.length - 1"
+                        @click="moveSign(appr, idxQuo, 1)">
+                        <q-tooltip>Geser ke kanan</q-tooltip>
+                      </q-btn>
+                      <q-btn flat dense icon="delete" color="red"
+                        @click="removeSign(appr, idxQuo)">
+                        <q-tooltip>Hapus</q-tooltip>
+                      </q-btn>
+                    </div>
+                  </div>
+                </q-card-section>
+                <q-card-section>
               <div class="row">
                 <div class="col">
                   <q-toggle
@@ -132,16 +158,6 @@
                     label="Other Approval ?"
                   />
                 </div>
-                <div class="col text-right q-pa-sm">
-                  <div>
-                    <q-btn
-                      flat
-                      icon="delete"
-                      color="red"
-                      @click="appr.splice(idxQuo, 1)"
-                    />
-                  </div>
-                </div>
               </div>
               <div class="row">
                 <div class="col">
@@ -181,6 +197,8 @@
                   ></q-input>
                 </div>
               </div>
+                </q-card-section>
+              </q-card>
             </div>
           </div>
         </fieldset>
@@ -230,6 +248,32 @@ onMounted(() => {
   getProfileData();
   getUsersList();
 });
+
+const moveSign = (arr, idx, dir) => {
+  const to = idx + dir;
+  if (to < 0 || to >= arr.length) return;
+  const [moved] = arr.splice(idx, 1);
+  arr.splice(to, 0, moved);
+};
+
+const removeSign = (arr, idx) => arr.splice(idx, 1);
+
+// what this row prints as, so the order is not guesswork
+const signRole = (quo) => {
+  if (quo.isOwnApproval) return "Pembuat";
+  if (quo.isEmptyApproval) return "Kosong (tanpa nama)";
+  if (quo.isSupplierOrCustApproval) return "Supplier / Customer";
+  if (quo.isOtherApproval) return "Nama bebas";
+  return "Approver";
+};
+
+const signTone = (quo) => {
+  if (quo.isOwnApproval) return "tone-own";
+  if (quo.isEmptyApproval) return "tone-empty";
+  if (quo.isSupplierOrCustApproval) return "tone-ext";
+  if (quo.isOtherApproval) return "tone-free";
+  return "tone-user";
+};
 
 const safeCapitalize = (str) =>
   str ? str.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()) : "";
@@ -288,3 +332,18 @@ const getUsersList = async () => {
     });
 };
 </script>
+
+<style scoped>
+.sign-card {
+  border-left: 4px solid var(--q-primary);
+  transition: box-shadow 0.15s ease;
+}
+.sign-card:hover {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+.sign-card.tone-own { border-left-color: #21ba45; }
+.sign-card.tone-user { border-left-color: #1976d2; }
+.sign-card.tone-ext { border-left-color: #f2c037; }
+.sign-card.tone-free { border-left-color: #9c27b0; }
+.sign-card.tone-empty { border-left-color: #bdbdbd; }
+</style>

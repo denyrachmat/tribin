@@ -26,7 +26,12 @@ class ServiceOprController extends Controller
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
     /**
      * Display a listing of the resource.
@@ -100,7 +105,10 @@ class ServiceOprController extends Controller
                     'TSRVF_ITMCD' => $valueDet['TSRVF_ITMCD'],
                     'TSRVF_PRC' => $valueDet['TSRVF_PRC'],
                     'TSRVF_QTY' => $valueDet['TSRVF_QTY'],
-                    'TSRVF_BC' => $valueDet['TSRVF_BC'] ?? ''
+                    'TSRVF_BC' => $valueDet['TSRVF_BC'] ?? '',
+                    // The column existed but was never written, so requests could not be
+                    // attributed to the person who asked for the part.
+                    'created_by' => Auth::check() ? Auth::user()->nick_name : null,
                 ]);
             }
         }
@@ -393,7 +401,10 @@ class ServiceOprController extends Controller
                                 'TSRVF_ITMCD' => $valueDet['TLOCREQ_ITMCD'],
                                 'TSRVF_PRC' => $valueDet['TLOCREQ_PRC'],
                                 'TSRVF_QTY' => $valueDet['TLOCREQ_QTY'],
-                                'TSRVF_BC' => $valueDet['TSRVF_BC'] ?? ''
+                                'TSRVF_BC' => $valueDet['TSRVF_BC'] ?? '',
+                                // The column existed but was never written, so requests could not be
+                                // attributed to the person who asked for the part.
+                                'created_by' => Auth::check() ? Auth::user()->nick_name : null,
                             ]);
                         }
                     }
@@ -403,28 +414,44 @@ class ServiceOprController extends Controller
             }
         }
 
-        $create = [];
-        foreach ($request->detail as $key => $value) {
-            $create[] = T_LOC_REQ::on($this->dedicatedConnection)->create([
-                'TLOCREQ_DOCNO' => $request->TLOCREQ_DOCNO,
-                'TLOCREQ_ITMCD' => $value['TLOCREQ_ITMCD'],
-                'TLOCREQ_QTY' => $value['TLOCREQ_QTY'],
-                'TLOCREQ_FRLOC' => $request->TLOCREQ_FRLOC,
-                'TLOCREQ_TOLOC' => $request->TLOCREQ_TOLOC,
-                'TLOCREQ_ISREP' => 0
-            ]);
+        // One row per (DOCNO, ITMCD, FRLOC, TOLOC, ISREP). A repeated save of the
+        // same request line updates the qty instead of appending a second row:
+        // this endpoint used to plain-create() and a double submit produced two
+        // identical rows (T_LOC_REQ id 791/792, JAT/SRV/26/12/02/0347-1).
+        // FRLOC/TOLOC/ISREP stay in the key because the reversal row below shares
+        // docno+item with its normal row by design.
+        $create = DB::connection($this->dedicatedConnection)->transaction(function () use ($request) {
+            $saved = [];
+            $by = Auth::check() ? Auth::user()->nick_name : null;
 
-            if ($value['TLOCREQ_ISREP'] == 1) {
-                $create[] = T_LOC_REQ::on($this->dedicatedConnection)->create([
+            foreach ($request->detail as $key => $value) {
+                $saved[] = T_LOC_REQ::on($this->dedicatedConnection)->updateOrCreate([
                     'TLOCREQ_DOCNO' => $request->TLOCREQ_DOCNO,
                     'TLOCREQ_ITMCD' => $value['TLOCREQ_ITMCD'],
+                    'TLOCREQ_FRLOC' => $request->TLOCREQ_FRLOC,
+                    'TLOCREQ_TOLOC' => $request->TLOCREQ_TOLOC,
+                    'TLOCREQ_ISREP' => 0,
+                ], [
                     'TLOCREQ_QTY' => $value['TLOCREQ_QTY'],
-                    'TLOCREQ_FRLOC' => $request->TLOCREQ_TOLOC,
-                    'TLOCREQ_TOLOC' => $request->TLOCREQ_FRLOC,
-                    'TLOCREQ_ISREP' => $value['TLOCREQ_ISREP']
+                    'TLOCREQ_CREATEDBY' => $by,
                 ]);
+
+                if ($value['TLOCREQ_ISREP'] == 1) {
+                    $saved[] = T_LOC_REQ::on($this->dedicatedConnection)->updateOrCreate([
+                        'TLOCREQ_DOCNO' => $request->TLOCREQ_DOCNO,
+                        'TLOCREQ_ITMCD' => $value['TLOCREQ_ITMCD'],
+                        'TLOCREQ_FRLOC' => $request->TLOCREQ_TOLOC,
+                        'TLOCREQ_TOLOC' => $request->TLOCREQ_FRLOC,
+                        'TLOCREQ_ISREP' => $value['TLOCREQ_ISREP'],
+                    ], [
+                        'TLOCREQ_QTY' => $value['TLOCREQ_QTY'],
+                        'TLOCREQ_CREATEDBY' => $by,
+                    ]);
+                }
             }
-        }
+
+            return $saved;
+        });
 
         return ['msg' => 'OK', 'DATA' => $create];
     }

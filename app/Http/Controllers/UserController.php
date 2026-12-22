@@ -20,13 +20,21 @@ class UserController extends Controller
 
     public function __construct()
     {
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
         $this->RSRoles = Role::select('*')->where('name', '!=', 'root')->get();
     }
 
     public function index()
     {
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if ($activeRole['code'] === 'root') {
             $this->RSRoles = Role::select('*')->get();
         }
@@ -36,6 +44,9 @@ class UserController extends Controller
     function formManagement()
     {
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if ($activeRole['code'] === 'root') {
             $this->RSRoles = Role::select('*')->get();
         }
@@ -60,7 +71,7 @@ class UserController extends Controller
         }
 
         # sekalian daftarkan ke Company Group
-        $selectedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        $selectedConnection = \App\Support\CompanyConnection::resolve($_COOKIE['CGID'] ?? '');
         $validator = Validator::make([
             'nick_name' => $request->nick_name,
             'connection' => $selectedConnection,
@@ -83,6 +94,7 @@ class UserController extends Controller
             'active' => 1,
             'role' => $request->role,
             'branch' => $request->branch,
+            'branches' => $request->input('branches'),
             'phone' => $request->phone,
         ]);
 
@@ -126,6 +138,9 @@ class UserController extends Controller
     function getPerCompanyGroup()
     {
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         $RS = User::select('users.id', 'users.name', 'email', 'users.created_at', 'role_name', 'description', 'active', 'description', 'users.nick_name', 'branch', 'MBRANCH_NM', 'phone')
             ->leftJoin('COMPANY_GROUP_ACCESSES', 'users.nick_name', '=', 'COMPANY_GROUP_ACCESSES.nick_name')
             ->leftJoin('roles', 'role_name', '=', 'roles.name')
@@ -152,6 +167,7 @@ class UserController extends Controller
                 'email' => $request->email,
                 'active' => $request->active,
                 'branch' => $request->branch,
+                'branches' => $request->input('branches'),
                 'phone' => $request->phone,
             ]);
 

@@ -45,7 +45,12 @@ class PurchaseController extends Controller
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
         $this->fpdf = new Fpdf;
         $this->fpdf->SetAutoPageBreak(false, 20);
     }
@@ -497,7 +502,7 @@ class PurchaseController extends Controller
     function loadByIdApproval(Request $request)
     {
         // return ($this->dedicatedConnection);
-        $RS = T_PCHREQDETA::on($request->conn)->select([
+        $RS = T_PCHREQDETA::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->select([
             "id",
             "TPCHREQDETA_ITMCD",
             DB::raw("CASE WHEN IS_ITMCD = 1
@@ -547,7 +552,7 @@ class PurchaseController extends Controller
     }
     function loadPOByIdApproval(Request $request)
     {
-        $RS = T_PCHORDDETA::on($request->has('conn') ? $request->conn : $this->dedicatedConnection)->select([
+        $RS = T_PCHORDDETA::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->select([
             "T_PCHORDDETA.id",
             "TPCHORDDETA_ITMCD",
             "MITM_ITMNMREAL AS MITM_ITMNM",
@@ -1081,6 +1086,9 @@ class PurchaseController extends Controller
         $dataPurchaseRequestTobeUpproved = [];
         $dataPurchaseRequestApproved = [];
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['accounting', 'director', 'manager', 'general_manager'])) {
             # Query untuk data Purchase Request dengan tipe "Normal"
             $RSDetail = DB::connection($this->dedicatedConnection)->table('T_PCHREQDETA')
@@ -1126,6 +1134,9 @@ class PurchaseController extends Controller
     {
         $data = [];
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {
             # Query untuk data Purchase Order
             $RSDetail = DB::connection($this->dedicatedConnection)->table('T_PCHORDDETA')
@@ -1152,10 +1163,13 @@ class PurchaseController extends Controller
 
     function approve(Request $request)
     {
-        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($request->has('conn') ? $request->conn : $this->dedicatedConnection);
+        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection));
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {
             $PRCode = base64_decode($request->id);
-            $RSPR = T_PCHREQHEAD::on($request->has('conn') ? $request->conn : $this->dedicatedConnection)->select('TPCHREQ_SUPCD', 'MSUP_CGCON')
+            $RSPR = T_PCHREQHEAD::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->select('TPCHREQ_SUPCD', 'MSUP_CGCON')
                 ->leftJoin('M_SUP', function ($join) {
                     $join->on('TPCHREQ_SUPCD', '=', 'MSUP_SUPCD')
                         ->on('TPCHREQ_BRANCH', '=', 'MSUP_BRANCH');
@@ -1165,7 +1179,7 @@ class PurchaseController extends Controller
                 ->first();
 
             # Periksa registrasi CG aktif di CG tujuan pada Customer Master
-            $RSCGActiveAsCustomer = M_CUS::on($request->has('conn') ? $request->conn : $RSPR->MSUP_CGCON)->select('MCUS_CUSCD')
+            $RSCGActiveAsCustomer = M_CUS::on(\App\Support\CompanyConnection::conn($request->conn, $RSPR->MSUP_CGCON))->select('MCUS_CUSCD')
                 ->where('MCUS_CGCON', $this->dedicatedConnection)->first();
 
             if (empty($RSCGActiveAsCustomer)) {
@@ -1173,7 +1187,7 @@ class PurchaseController extends Controller
             }
 
             # registrasi Item (jika belum ada) di CG tujuan pada Item Master
-            $RSPRDetail = T_PCHREQDETA::on($request->has('conn') ? $request->conn : $this->dedicatedConnection)->select('TPCHREQDETA_ITMQT', 'M_ITM.*')
+            $RSPRDetail = T_PCHREQDETA::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->select('TPCHREQDETA_ITMQT', 'M_ITM.*')
                 ->leftJoin('M_ITM', function ($join) {
                     $join->on('TPCHREQDETA_ITMCD', '=', 'MITM_ITMCD')
                         ->on('TPCHREQDETA_BRANCH', '=', 'MITM_BRANCH');
@@ -1183,12 +1197,12 @@ class PurchaseController extends Controller
                 ->whereNull('T_PCHREQDETA.deleted_at')
                 ->get();
             foreach ($RSPRDetail as $r) {
-                $totalRow = M_ITM::on($request->has('conn') ? $request->conn : $RSPR->MSUP_CGCON)
+                $totalRow = M_ITM::on(\App\Support\CompanyConnection::conn($request->conn, $RSPR->MSUP_CGCON))
                     ->where('MITM_ITMCD', $r->MITM_ITMCD)
                     ->where('MITM_BRANCH', $r->MITM_BRANCH)
                     ->count();
                 if ($totalRow === 0) {
-                    M_ITM::on($request->has('conn') ? $request->conn : $RSPR->MSUP_CGCON)->create([
+                    M_ITM::on(\App\Support\CompanyConnection::conn($request->conn, $RSPR->MSUP_CGCON))->create([
                         'MITM_ITMCD' => $r->MITM_ITMCD,
                         'MITM_ITMNM' => $r->MITM_ITMNM,
                         'MITM_STKUOM' => $r->MITM_STKUOM,
@@ -1203,7 +1217,7 @@ class PurchaseController extends Controller
                 }
             }
 
-            $affectedRow = T_PCHREQHEAD::on($request->has('conn') ? $request->conn : $this->dedicatedConnection)
+            $affectedRow = T_PCHREQHEAD::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))
                 ->where('TPCHREQ_PCHCD', $PRCode)
                 ->where('TPCHREQ_BRANCH', $request->TPCHREQ_BRANCH)
                 ->update([
@@ -1217,7 +1231,7 @@ class PurchaseController extends Controller
                     ->where('connection', $this->dedicatedConnection)
                     ->first();
 
-                $LastLine = DB::connection($request->has('conn') ? $request->conn : $this->dedicatedConnection)->table('T_PCHORDHEAD')
+                $LastLine = DB::connection(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->table('T_PCHORDHEAD')
                     ->whereMonth('created_at', '=', date('m'))
                     ->whereYear('created_at', '=', date('Y'))
                     ->whereYear('TPCHORD_BRANCH', '=', $request->TPCHREQ_BRANCH)
@@ -1259,13 +1273,13 @@ class PurchaseController extends Controller
                 }
 
                 # Simpan data ke Tabel PO Header
-                T_PCHORDHEAD::on($request->has('conn') ? $request->conn : $this->dedicatedConnection)->create($headerTable);
+                T_PCHORDHEAD::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->create($headerTable);
 
                 # Simpan data ke Tabel PO Detail
-                T_PCHORDDETA::on($request->has('conn') ? $request->conn : $this->dedicatedConnection)->insert($detailTable);
+                T_PCHORDDETA::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))->insert($detailTable);
 
                 # Generate Sales Order Draft di CG tujuan
-                $LastLine = DB::connection($request->has('conn') ? $request->conn : $RSPR->MSUP_CGCON)->table('T_SLO_DRAFT_HEAD')
+                $LastLine = DB::connection(\App\Support\CompanyConnection::conn($request->conn, $RSPR->MSUP_CGCON))->table('T_SLO_DRAFT_HEAD')
                     ->whereMonth('created_at', '=', date('m'))
                     ->whereYear('created_at', '=', date('Y'))
                     ->whereYear('TSLODRAFT_BRANCH', '=', $request->TPCHREQ_BRANCH)
@@ -1291,7 +1305,7 @@ class PurchaseController extends Controller
                 ];
 
                 # Simpan data ke Tabel RO Header di CG tujuan
-                T_SLO_DRAFT_HEAD::on($request->has('conn') ? $request->conn : $RSPR->MSUP_CGCON)->create($headerTable);
+                T_SLO_DRAFT_HEAD::on(\App\Support\CompanyConnection::conn($request->conn, $RSPR->MSUP_CGCON))->create($headerTable);
 
                 # Simpan data ke Tabel RO Detail di CG tujuan
                 $detailTable = [];
@@ -1306,7 +1320,7 @@ class PurchaseController extends Controller
                         'TSLODRAFTDETA_BRANCH' => $request->TPCHREQ_BRANCH,
                     ];
                 }
-                T_SLO_DRAFT_DETAIL::on($request->has('conn') ? $request->conn : $RSPR->MSUP_CGCON)->insert($detailTable);
+                T_SLO_DRAFT_DETAIL::on(\App\Support\CompanyConnection::conn($request->conn, $RSPR->MSUP_CGCON))->insert($detailTable);
                 $message = 'Approved';
             } else {
                 $message = 'Something wrong please contact admin';
@@ -1321,8 +1335,11 @@ class PurchaseController extends Controller
     function approvePO(Request $request, $id)
     {
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($request->conn);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {
-            $affectedRow = T_PCHORDHEAD::on($request->conn)
+            $affectedRow = T_PCHORDHEAD::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))
                 ->where('TPCHORD_PCHCD', base64_decode($id))
                 ->where('TPCHORD_BRANCH', $request->TPCHORD_BRANCH)
                 ->update([
@@ -1345,9 +1362,12 @@ class PurchaseController extends Controller
 
     function reject(Request $request)
     {
-        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($request->has('conn') ? $request->conn : $this->dedicatedConnection);
+        $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection));
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {
-            $affectedRow = T_PCHREQHEAD::on($request->has('conn') ? $request->conn : $this->dedicatedConnection)
+            $affectedRow = T_PCHREQHEAD::on(\App\Support\CompanyConnection::conn($request->conn, $this->dedicatedConnection))
                 ->where('TPCHREQ_PCHCD', base64_decode($request->id))
                 ->where('TPCHREQ_BRANCH', $request->TPCHREQ_BRANCH)
                 ->update([
@@ -1364,6 +1384,9 @@ class PurchaseController extends Controller
     function rejectPO(Request $request)
     {
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {
             $affectedRow = T_PCHORDHEAD::on($this->dedicatedConnection)
                 ->where('TPCHORD_PCHCD', base64_decode($request->id))
@@ -1391,6 +1414,8 @@ class PurchaseController extends Controller
 
     function fetchPurchaseReport(Request $request)
     {
+        $currentDBName = DB::connection()->getDatabaseName();
+
         $data = T_PCHORDHEAD::on($this->dedicatedConnection)->select(
             'TPCHORD_PCHCD',
             'TPCHORD_ISSUDT',
@@ -1422,7 +1447,7 @@ class PurchaseController extends Controller
                 $join->on('T_PCHORDDETA.TPCHORDDETA_ITMCD', 'item_code');
                 $join->where('T_RCV_DETAIL.updated_by', '<>', null);
             })
-            ->leftJoin(DB::raw("(SELECT * FROM jatpower_tribin.T_TAX_MAP WHERE TTAXM_CG = '" . $this->dedicatedConnection . "') AS T_TAX_MAP"), function ($join) {
+            ->leftJoin(DB::raw("(SELECT * FROM `{$currentDBName}`.T_TAX_MAP WHERE TTAXM_CG = '" . $this->dedicatedConnection . "') AS T_TAX_MAP"), function ($join) {
                 $join->on('TPCHORD_PCHCD', '=', 'TTAXM_DOCNO');
             })
             ->orderBy('TPCHORD_ISSUDT', 'desc')
@@ -1507,6 +1532,7 @@ class PurchaseController extends Controller
     {
         set_time_limit(300); // 5 minutes timeout
         $companyGroupData = CompanyGroup::where('connection', $this->dedicatedConnection)->first();
+        $currentDBName = DB::connection()->getDatabaseName();
 
         $data = T_PCHORDHEAD::on($this->dedicatedConnection)
             ->select(
@@ -1531,8 +1557,8 @@ class PurchaseController extends Controller
                             THEN SUM(TPCHORDDETA_ITMQT * TPCHORDDETA_ITMPRC_PER) * (MTAX_AMT / 100)
                             ELSE MTAX_AMT
                         END
-                    FROM jatpower_tribin.T_TAX_MAP
-                    INNER JOIN jatpower_tribin.M_TAX ON TTAXM_TYPE = MTAX_CODE
+                    FROM `{$currentDBName}`.T_TAX_MAP
+                    INNER JOIN `{$currentDBName}`.M_TAX ON TTAXM_TYPE = MTAX_CODE
                     WHERE TTAXM_DOCNO = TPCHORD_PCHCD
                     AND TTAXM_CG = '" . $this->dedicatedConnection . "'
                     AND deleted_at IS NULL

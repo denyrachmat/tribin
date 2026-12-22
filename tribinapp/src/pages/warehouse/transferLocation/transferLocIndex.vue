@@ -90,7 +90,6 @@
           map-options
           :loading="loading"
           @update:model-value="onChooseLocation"
-          :disable="loading"
         />
       </div>
       <div class="col-12 col-sm-6">
@@ -109,7 +108,6 @@
           emit-value
           map-options
           :loading="loading"
-          :disable="loading"
         />
       </div>
     </div>
@@ -148,7 +146,7 @@
           v-model="filter"
           placeholder="Search"
           outlined
-          @update:model-value="getItem()"
+          @update:model-value="onFilterChanged"
           debounce="1000"
         >
           <template v-slot:append>
@@ -219,6 +217,20 @@ const cols = ref([
     field: "STOCK",
     sortable: true,
   },
+  {
+    name: "STOCK_BC",
+    align: "left",
+    label: "Barcoded Stock",
+    field: "STOCK_BC",
+    sortable: true,
+  },
+  {
+    name: "STOCK_NOBC",
+    align: "left",
+    label: "Unbarcoded Stock",
+    field: "STOCK_NOBC",
+    sortable: true,
+  },
 ]);
 
 const rows = ref([])
@@ -232,6 +244,21 @@ onMounted(async () => {
   }
 });
 
+const buildItemFilter = (val) =>
+  val
+    ? [
+        {
+          cols: filterCol.value || "MITM_ITMNMREAL",
+          param: "like",
+          value: val,
+        },
+      ]
+    : [];
+
+const onFilterChanged = async () => {
+  await getItem(buildItemFilter(filter.value));
+};
+
 const filterFn = (val, update, abort, fun) => {
   update(async () => {
     if (fun === "loc") {
@@ -243,18 +270,12 @@ const filterFn = (val, update, abort, fun) => {
     }
 
     if (fun === "item") {
-      await getItem([
-        {
-          cols: filterCol.value,
-          param: "like",
-          value: filter.value,
-        },
-      ]);
+      await getItem(buildItemFilter(val));
     }
   });
 };
 
-const getLocation = async (val, cols = "MSUP_SUPNM") => {
+const getLocation = async (val, cols = "MLOC_LOCCD") => {
   loading.value = true;
   await api_web
     .post(`location/searchAPI`, {
@@ -276,7 +297,7 @@ const onChooseCGTo = async (value) => {
   await getLocationTo("", "MLOC_LOCNM");
 };
 
-const getLocationTo = async (val, cols = "MSUP_SUPNM") => {
+const getLocationTo = async (val, cols = "MLOC_LOCCD") => {
   loading.value = true;
   await api_web
     .post(`location/searchAPI/${CGTO.value}`, {

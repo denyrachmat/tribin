@@ -24,7 +24,12 @@ class transferRequestController extends Controller
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
     /**
      * Display a listing of the resource.
@@ -149,7 +154,11 @@ class transferRequestController extends Controller
                 ->update([
                     'TLOCREQ_SUBMITTED' => date('Y-m-d H:i:s'),
                     'TLOCREQ_APPRVDT' => null,
-                    'TLOCREQ_APPRVBY' => null
+                    'TLOCREQ_APPRVBY' => null,
+                    // Who actually submitted. The submit is the moment the operator
+                    // commits the request, so this - not the approver - is the name
+                    // the Surat Jalan should carry as "Dibuat oleh".
+                    'TLOCREQ_CREATEDBY' => Auth::check() ? Auth::user()->nick_name : null,
                 ]);
 
             $skipped = count($request->data) - count($processedIds);
@@ -448,6 +457,9 @@ class transferRequestController extends Controller
     {
         ini_set('max_execution_time', 600);
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (!in_array($activeRole['code'], ['manager', 'general_manager', 'root'])) {
             return response()->json([
                 'msg' => 'Unauthorized, only Manager/GM/Root can approve this transfer.'

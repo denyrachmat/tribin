@@ -41,7 +41,7 @@
       </div>
     </div>
     <div class="row q-col-gutter-md q-pt-md">
-      <div class="col-12">
+      <div class="col-11">
         <q-uploader
           ref="uploaderRef"
           class="full-height"
@@ -56,6 +56,18 @@
           :url="''"
           @added="onAdded"
         />
+      </div>
+      <div class="col-1 flex flex-center">
+        <q-btn
+          icon="download"
+          color="primary"
+          label="Template"
+          no-caps
+          :loading="downloadingTemplate"
+          @click="downloadTemplate"
+        >
+          <q-tooltip>Download stock take template (.xlsx)</q-tooltip>
+        </q-btn>
       </div>
     </div>
 
@@ -73,6 +85,30 @@ const selected_file = ref(null);
 const check_if_document_upload = ref(false);
 const isRegisterItem = ref(false);
 const uploaderRef = ref(null)
+const downloadingTemplate = ref(false)
+
+const downloadTemplate = async () => {
+  if (downloadingTemplate.value) return
+  downloadingTemplate.value = true
+  try {
+    const resp = await api_web.get("inventory/downloadStockTakeTemplate", {
+      responseType: "blob",
+    })
+    const url = window.URL.createObjectURL(new Blob([resp.data]))
+    const a = document.createElement("a")
+    a.href = url
+    a.setAttribute("download", "stock_take_template.xlsx")
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    window.URL.revokeObjectURL(url)
+  } catch (err) {
+    console.log("download template failed", err)
+    $q.notify({ type: "negative", message: "Gagal download template" })
+  } finally {
+    downloadingTemplate.value = false
+  }
+}
 
 const file_selected = (file) => {
   selected_file.value = file[0];

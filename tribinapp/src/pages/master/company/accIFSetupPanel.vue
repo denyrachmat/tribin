@@ -98,7 +98,7 @@
 </template>
 <script setup>
 import { onMounted, ref } from "vue";
-import { api, api_web, api_acc } from "boot/axios";
+import { api, api_web } from "boot/axios";
 import { useQuasar } from "quasar";
 
 const forms = ref({
@@ -232,18 +232,9 @@ const getTransSuppTypeList = async () => {
 
 const getCOAList = async (idx) => {
   loading.value = true;
-  const getCG =
-    document.cookie
-      .split("; ")
-      .find((row) => row.startsWith("CGID="))
-      ?.split("=")[1] || "";
 
-  await api_acc
-    .get(`feature-list?cg_code=${CGData.value}`, {
-      headers: {
-        "X-API-KEY": process.env.API_KEY_ACC,
-      },
-    })
+  await api_web
+    .get(`acc/feature-list?cg_code=${CGData.value}`)
     .then((val) => {
       loading.value = false;
       console.log(val);
@@ -264,18 +255,9 @@ const getCOAList = async (idx) => {
 
 const getCOAListSupp = async (idx) => {
   loading.value = true;
-  const getCG =
-    document.cookie
-      .split("; ")
-      .find((row) => row.startsWith("CGID="))
-      ?.split("=")[1] || "";
 
-  await api_acc
-    .get(`feature-list?cg_code=${CGData.value}`, {
-      headers: {
-        "X-API-KEY": process.env.API_KEY_ACC,
-      },
-    })
+  await api_web
+    .get(`acc/feature-list?cg_code=${CGData.value}`)
     .then((val) => {
       loading.value = false;
       console.log(listCOASupp);

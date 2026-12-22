@@ -2,16 +2,24 @@
 namespace App\Http\Controllers;
 
 use App\Models\C_ITRN;
+use App\Models\M_SUP;
+use App\Models\M_CUS;
 use App\Models\T_PCHORDDETA;
+use App\Models\T_PCHORDHEAD;
+use App\Models\T_DLVORDDETA;
 use App\Models\T_RCV_BC_DETAIL;
 use App\Models\T_RCV_DETAIL;
 use App\Models\T_RCV_HEAD;
+use App\Models\User;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Exception;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
+use Milon\Barcode\Facades\DNS1DFacade as DNS1D;
 use Maatwebsite\Excel\Facades\Excel;
 use App\Exports\warehouse\incomingBarcodeExport;
 use App\Traits\gencodeTraits;
@@ -23,10 +31,28 @@ class ReceiveController extends Controller
 
     protected $dedicatedConnection;
 
+    /**
+     * Document forms that must never be a barcode source.
+     *
+     * ADJ-INC / ADJ-OUT are stock adjustments, not receipts: the stock behind
+     * them was already counted in or out, so a label printed from an ADJ pool
+     * re-labels a quantity that never arrived through receiving.
+     *
+     * Shared by the picker (unbarcodedSourcePools) and the submit path
+     * (lockUnbarcodedStock) so a direct POST naming an ADJ docno is rejected,
+     * not merely hidden.
+     */
+    private const NON_RECEIVING_FORMS = ['ADJ-INC', 'ADJ-OUT'];
+
     public function __construct()
     {
         date_default_timezone_set('Asia/Jakarta');
-        $this->dedicatedConnection = Crypt::decryptString($_COOKIE['CGID']);
+        // Tolerate a missing/unreadable CGID instead of throwing in the
+        // constructor: an unauthenticated request must reach the auth
+        // middleware (302), not 500 before the pipeline runs.
+        $raw = $_COOKIE['CGID'] ?? '';
+
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($raw);
     }
 
     function index()
@@ -134,53 +160,205 @@ class ReceiveController extends Controller
         return ['data' => $data];
     }
 
+    /**
+     * Delete an incoming document and reverse exactly the stock it owns.
+     *
+     * Reversal is scoped to this document's own identity: the receipt code,
+     * the incoming location/form, and id_reff values that belong to this
+     * document's lines (pool rows posted by submit(), barcode rows posted by
+     * confirmIncoming()). Anything else in C_ITRN - another document, another
+     * location - is left alone.
+     *
+     * Idempotent: the header is soft-deleted, and a second delete finds no
+     * live header and reverses nothing.
+     */
     function delete($id)
     {
-        $affectedRow = T_RCV_DETAIL::on($this->dedicatedConnection)->where('id_header', $id)
-            ->update([
-                'deleted_at' => date('Y-m-d H:i:s'),
-                'deleted_by' => Auth::user()->nick_name
-            ]);
+        $conn = $this->dedicatedConnection;
 
-        $countRow = T_RCV_DETAIL::on($this->dedicatedConnection)
-            ->where('id_header', $id)
+        try {
+            return DB::connection($conn)->transaction(function () use ($id, $conn) {
+                $head = T_RCV_HEAD::on($conn)
+                    ->where('id', $id)
+                    ->where('TRCV_BRANCH', Auth::user()->branch)
+                    ->whereNull('deleted_at')
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$head) {
+                    return [
+                        'msg' => 'could not be deleted',
+                        'affectedRow' => 0,
+                        'headRowsCount' => 0,
+                        'stockReversed' => 0,
+                    ];
+                }
+
+                $detailIds = T_RCV_DETAIL::on($conn)
+                    ->where('id_header', $head->id)
+                    ->pluck('id')
+                    ->all();
+
+                $barcodes = T_RCV_BC_DETAIL::on($conn)
+                    ->where('TRCVBC_DOCNO', $head->TRCV_RCVCD)
+                    ->pluck('TRCVBC_BCCD')
+                    ->all();
+
+                $stockReversed = 0;
+                if (!empty($detailIds) || !empty($barcodes)) {
+                    $incLeg = $this->whFor('EVENT_LIST_INC_PO', self::FLAG_INC, $conn, $head->TRCV_BRANCH);
+                    $incLoc = $incLeg['MGECD_VALUE'] ?? 'WH1';
+                    $incForm = $incLeg['MGECD_DESC'] ?? 'INC-SHP';
+
+                    $q = C_ITRN::on($conn)
+                        ->where('CITRN_BRANCH', $head->TRCV_BRANCH)
+                        ->where('CITRN_DOCNO', $head->TRCV_RCVCD)
+                        ->where('CITRN_LOCCD', $incLoc)
+                        ->where('CITRN_FORM', $incForm);
+
+                    $q->where(function ($w) use ($detailIds, $barcodes) {
+                        if (!empty($detailIds)) {
+                            $w->whereIn('id_reff', $detailIds);
+                        }
+                        if (!empty($barcodes)) {
+                            $w->orWhereIn('id_reff', $barcodes);
+                        }
+                    });
+
+                    $stockReversed = $q->delete();
+                }
+
+                $affectedRow = T_RCV_DETAIL::on($conn)->where('id_header', $head->id)
+                    ->update([
+                        'deleted_at' => date('Y-m-d H:i:s'),
+                        'deleted_by' => Auth::user()->nick_name
+                    ]);
+
+                if (!empty($head->TRCV_RCVCD)) {
+                    T_RCV_BC_DETAIL::on($conn)->where('TRCVBC_DOCNO', $head->TRCV_RCVCD)->delete();
+                }
+
+                // The return never happened any more, so the delivery line goes
+                // back to "unreturned" - unless another live return document
+                // still covers the same line item.
+                $this->clearReturnedLines($conn, $head);
+
+                $liveDetails = T_RCV_DETAIL::on($conn)
+                    ->where('id_header', $head->id)
+                    ->whereNull('deleted_at')
+                    ->count();
+
+                $headerDeleted = 0;
+                if ($liveDetails === 0) {
+                    $headerDeleted = T_RCV_HEAD::on($conn)->where('id', $head->id)
+                        ->whereNull('deleted_at')
+                        ->update([
+                            'deleted_at' => date('Y-m-d H:i:s'),
+                            'deleted_by' => Auth::user()->nick_name,
+                        ]);
+                }
+
+                return [
+                    'msg' => $liveDetails === 0 ? 'OK' : 'could not be deleted',
+                    'affectedRow' => $affectedRow,
+                    'headRowsCount' => $liveDetails,
+                    'headerDeleted' => $headerDeleted,
+                    'stockReversed' => $stockReversed,
+                ];
+            });
+        } catch (Exception $e) {
+            return response()->json([[$e->getMessage()]], 406);
+        }
+    }
+
+    /**
+     * True when the document is a return from a customer (RCV_STATE = 2): its
+     * TRCV_SUPCD has no M_SUP row. PO receipts always have a real supplier.
+     */
+    private function isReturnDocument($conn, $head): bool
+    {
+        if (empty($head) || empty($head->TRCV_REFFNO)) {
+            return false;
+        }
+
+        return !DB::connection($conn)->table('M_SUP')
+            ->where('MSUP_SUPCD', $head->TRCV_SUPCD)
+            ->where('MSUP_BRANCH', $head->TRCV_BRANCH)
+            ->exists();
+    }
+
+    /**
+     * Mark the delivery lines this incoming return document covers as returned.
+     *
+     * Lifecycle point: only once the returned qty has actually been posted to
+     * stock (submit() / confirmIncoming()), never at document creation, so
+     * `unreturnedItem()` keeps listing a line until its stock is back.
+     *
+     * The reference is the parent delivery code; type 4/5 documents carry the
+     * full code while the rest are keyed by the segment before the first '/',
+     * same rule InvoiceController::search uses for `rcv=1`.
+     *
+     * Idempotent: returned_at is only ever written where it is still NULL.
+     */
+    private function markReturnedLines($conn, $head, array $itemCodes): int
+    {
+        $itemCodes = array_values(array_unique(array_filter($itemCodes)));
+        if (empty($itemCodes) || !$this->isReturnDocument($conn, $head)) {
+            return 0;
+        }
+
+        return DB::connection($conn)->table('T_DLVORDDETA')
+            ->where('TDLVORDDETA_BRANCH', $head->TRCV_BRANCH)
+            ->whereIn('TDLVORDDETA_ITMCD_ACT', $itemCodes)
+            ->whereNull('returned_at')
             ->whereNull('deleted_at')
-            ->count();
+            ->where(function ($q) use ($head) {
+                $q->where('TDLVORDDETA_DLVCD', $head->TRCV_REFFNO)
+                    ->orWhereRaw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) = ?", [$head->TRCV_REFFNO]);
+            })
+            ->update([
+                'returned_at' => date('Y-m-d H:i:s'),
+                'updated_by' => Auth::user()->nick_name,
+            ]);
+    }
 
-        $cekDOC = T_RCV_HEAD::on($this->dedicatedConnection)
-            ->where('id', $id)
-            ->first();
-
-        if (!$cekDOC) {
-            return [
-                'msg' => 'could not be deleted',
-                'affectedRow' => $affectedRow,
-                'headRowsCount' => $countRow,
-            ];
+    /**
+     * Undo markReturnedLines() for a document being deleted - but only for item
+     * codes no other live return document still covers, so a partial return
+     * that remains on file keeps its line marked.
+     */
+    private function clearReturnedLines($conn, $head): int
+    {
+        if (!$this->isReturnDocument($conn, $head)) {
+            return 0;
         }
 
-        if (!empty($cekDOC->TRCV_DOCNO)) {
-            T_RCV_BC_DETAIL::on($this->dedicatedConnection)->where('TRCVBC_DOCNO', $cekDOC->TRCV_DOCNO)->delete();
-        }
+        $stillCovered = DB::connection($conn)->table('T_RCV_HEAD as h')
+            ->join('T_RCV_DETAIL as d', 'd.id_header', '=', 'h.id')
+            ->leftJoin('M_SUP as s', function ($join) {
+                $join->on('s.MSUP_SUPCD', '=', 'h.TRCV_SUPCD')
+                    ->on('s.MSUP_BRANCH', '=', 'h.TRCV_BRANCH');
+            })
+            ->where('h.TRCV_REFFNO', $head->TRCV_REFFNO)
+            ->where('h.TRCV_BRANCH', $head->TRCV_BRANCH)
+            ->where('h.id', '<>', $head->id)
+            ->whereNull('h.deleted_at')
+            ->whereNull('d.deleted_at')
+            ->whereNull('s.MSUP_SUPCD');
 
-        // Header tetap dihapus walau tidak ada detail (mis. data NG lama yang
-        // tersimpan tanpa line sebelum validasi FE ditambahkan).
-        $headerDeleted = 0;
-        if ($countRow === 0) {
-            $headerDeleted = T_RCV_HEAD::on($this->dedicatedConnection)
-                ->where('id', $id)
-                ->update([
-                    'deleted_at' => date('Y-m-d H:i:s'),
-                    'deleted_by' => Auth::user()->nick_name,
-                ]);
-        }
-
-        return [
-            'msg' => $countRow === 0 ? 'OK' : 'could not be deleted',
-            'affectedRow' => $affectedRow,
-            'headRowsCount' => $countRow,
-            'headerDeleted' => $headerDeleted,
-        ];
+        return DB::connection($conn)->table('T_DLVORDDETA')
+            ->where('TDLVORDDETA_BRANCH', $head->TRCV_BRANCH)
+            ->whereNotNull('returned_at')
+            ->whereNull('deleted_at')
+            ->where(function ($q) use ($head) {
+                $q->where('TDLVORDDETA_DLVCD', $head->TRCV_REFFNO)
+                    ->orWhereRaw("SUBSTRING_INDEX(TDLVORDDETA_DLVCD, '/', 1) = ?", [$head->TRCV_REFFNO]);
+            })
+            ->whereNotIn('TDLVORDDETA_ITMCD_ACT', $stillCovered->pluck('d.item_code')->all() ?: [''])
+            ->update([
+                'returned_at' => null,
+                'updated_by' => Auth::user()->nick_name,
+            ]);
     }
 
     function save(Request $request)
@@ -199,6 +377,7 @@ class ReceiveController extends Controller
             'TRCV_RCVCD' => $request->TRCV_RCVCD,
             'TRCV_SUPCD' => $request->TRCV_SUPCD,
             'TRCV_ISSUDT' => $request->TRCV_ISSUDT,
+            'TRCV_REMARK' => $request->TRCV_REMARK,
             'created_by' => Auth::user()->nick_name,
             'TRCV_BRANCH' => Auth::user()->branch
         ];
@@ -292,6 +471,7 @@ class ReceiveController extends Controller
             'created_by' => Auth::user()->nick_name,
             'TRCV_DOCNO' => $request->TRCV_DOCNO,
             'TRCV_REFFNO' => $request->TRCV_REFFNO,
+            'TRCV_REMARK' => $request->TRCV_REMARK,
         ]);
 
         T_RCV_DETAIL::on($this->dedicatedConnection)->where('id_header', $head->id)->delete();
@@ -380,13 +560,19 @@ class ReceiveController extends Controller
             "TRCV_REFFNO",
             "TRCV_DOCNO",
             DB::raw("CASE WHEN MSUP_SUPCD IS NULL THEN MCUS_CUSCD ELSE MSUP_SUPCD END AS MSUP_SUPCD"),
-            DB::raw("CASE WHEN MSUP_SUPCD IS NULL THEN MCUS_CUSNM ELSE MSUP_SUPNM END AS MSUP_SUPNM"),
+            // Last fallback is the raw TRCV_SUPCD: a header whose party exists in
+            // neither master still has an invoice code, and an empty Name column
+            // tells the operator nothing. The code is the honest label.
+            DB::raw("CASE WHEN MSUP_SUPCD IS NOT NULL THEN MSUP_SUPNM WHEN MCUS_CUSCD IS NOT NULL THEN MCUS_CUSNM ELSE TRCV_SUPCD END AS MSUP_SUPNM"),
             DB::raw("CASE WHEN MSUP_SUPCD IS NULL THEN MCUS_CURCD ELSE MSUP_CURCD END AS MSUP_CURCD"),
             "TRCV_SUBMITTED_AT",
-            DB::raw('SUM(quantity) AS TOT_RCV'),
-            DB::raw('SUM(TRCVDET_TOTAMT) AS TOT_AMT'),
-            DB::raw('CASE WHEN MSUP_SUPCD IS NULL THEN 2 ELSE 1 END AS RCV_STATE'),
-            DB::raw('SUM(TRCVBC_BCQT) AS CONFIRMED_QTY')
+            DB::raw('COALESCE(SUM(quantity), 0) AS TOT_RCV'),
+            DB::raw('COALESCE(SUM(TRCVDET_TOTAMT), 0) AS TOT_AMT'),
+            // 0, not NULL, when the party is in neither master: the formatter
+            // renders NULL and 0 identically ("Unknown"), but a NULL here also
+            // breaks any consumer that does arithmetic on the state.
+            DB::raw('CASE WHEN MSUP_SUPCD IS NOT NULL THEN 1 WHEN MCUS_CUSCD IS NOT NULL THEN 2 ELSE 0 END AS RCV_STATE'),
+            DB::raw('COALESCE(SUM(TRCVBC_BCQT), 0) AS CONFIRMED_QTY')
         ])
             ->leftJoin("M_SUP", function ($join) {
                 $join->on('TRCV_SUPCD', '=', 'MSUP_SUPCD')->on('TRCV_BRANCH', '=', 'MSUP_BRANCH');
@@ -394,7 +580,11 @@ class ReceiveController extends Controller
             ->leftJoin("M_CUS", function ($join) {
                 $join->on('TRCV_SUPCD', '=', 'MCUS_CUSCD')->on('TRCV_BRANCH', '=', 'MCUS_BRANCH');
             })
-            ->leftJoin(DB::raw('(SELECT T_RCV_DETAIL.*, (quantity * unit_price) AS TRCVDET_TOTAMT FROM T_RCV_DETAIL) T_RCV_DETAIL'), "T_RCV_HEAD.id", 'id_header')
+            // deleted_at IS NULL inside the derived table: the `det` relation below
+            // filters soft-deleted rows (:616), so counting them here made TOT_RCV
+            // disagree with the rows the Confirm dialog can list. Retail doc 548
+            // rendered TOT_RCV=2 / CONFIRMED_QTY=1 (button ACTIVE) with det = 0.
+            ->leftJoin(DB::raw('(SELECT T_RCV_DETAIL.*, (quantity * unit_price) AS TRCVDET_TOTAMT FROM T_RCV_DETAIL WHERE deleted_at IS NULL) T_RCV_DETAIL'), "T_RCV_HEAD.id", 'id_header')
             ->leftJoin('T_RCV_BC_DETAIL', "TRCVBC_DETID", 'T_RCV_DETAIL.id')
             ->with([
                 'bc' => function ($f) {
@@ -448,7 +638,17 @@ class ReceiveController extends Controller
                 }
             ])
             ->where('TRCV_BRANCH', Auth::user()->branch)
-            // ->where('TRCV_RCVCD', 'NOT LIKE', 'STK%')
+            ->whereNull('T_RCV_HEAD.deleted_at')
+            // ADJ-/STK- headers belong to Stock Adjustment / Stock Taking, not
+            // Incoming: they carry no T_RCV_DETAIL rows and no supplier, so they
+            // render with every money/qty column NULL. COALESCE on DOCNO is
+            // required, not cosmetic: TRCV_DOCNO is NULL on 212/247 jatpt rows
+            // and `NULL NOT LIKE 'ADJ-%'` is NULL, so a bare predicate would
+            // drop every one of them.
+            ->whereRaw("COALESCE(TRCV_DOCNO, '') NOT LIKE 'ADJ-%'")
+            ->whereRaw("COALESCE(TRCV_DOCNO, '') NOT LIKE 'STK-%'")
+            ->where('TRCV_RCVCD', 'NOT LIKE', 'ADJ-%')
+            ->where('TRCV_RCVCD', 'NOT LIKE', 'STK-%')
             ->groupBy(
                 "T_RCV_HEAD.id",
                 "MSUP_SUPNM",
@@ -593,6 +793,9 @@ class ReceiveController extends Controller
             })
             ->where('TRCV_BRANCH', Auth::user()->branch)
             ->where('TRCV_RCVCD', 'NOT LIKE', 'STK%')
+            // Outgoing Return only returs PO receipts; customer receipts
+            // (TRCV_SUPCD holding a CUST code, no M_SUP row) are excluded.
+            ->whereNotNull('MSUP_SUPCD')
             ->groupBy(
                 "T_RCV_HEAD.id",
                 "MSUP_SUPNM",
@@ -617,37 +820,56 @@ class ReceiveController extends Controller
 
     function submit(Request $request)
     {
+        $conn = $this->dedicatedConnection;
+
         try {
             $doc = base64_decode($request->id);
-            DB::connection($this->dedicatedConnection)->beginTransaction();
-            $affectedRow = T_RCV_HEAD::on($this->dedicatedConnection)
-                ->where('id', $doc)
-                ->whereNull('TRCV_SUBMITTED_AT')
-                ->update([
+
+            return DB::connection($conn)->transaction(function () use ($doc, $conn) {
+                // Claim the document first. The guard is what makes repeat
+                // submit free: only the caller that flips TRCV_SUBMITTED_AT
+                // from NULL gets to post stock, everyone else sees 0 rows.
+                $head = T_RCV_HEAD::on($conn)
+                    ->where('id', $doc)
+                    ->where('TRCV_BRANCH', Auth::user()->branch)
+                    ->whereNull('TRCV_SUBMITTED_AT')
+                    ->whereNull('deleted_at')
+                    ->lockForUpdate()
+                    ->first();
+
+                if (!$head) {
+                    return ['message' => 'Already submitted or not found', 'posted' => 0];
+                }
+
+                T_RCV_HEAD::on($conn)->where('id', $head->id)->update([
                     'TRCV_SUBMITTED_AT' => date('Y-m-d H:i:s'),
                     'TRCV_SUBMITTED_BY' => Auth::user()->nick_name
                 ]);
-            if ($affectedRow) {
-                $incLeg = $this->whFor('EVENT_LIST_INC_PO', self::FLAG_INC, $this->dedicatedConnection, Auth::user()->branch);
+
+                $incLeg = $this->whFor('EVENT_LIST_INC_PO', self::FLAG_INC, $conn, $head->TRCV_BRANCH);
                 $incLoc = $incLeg['MGECD_VALUE'] ?? 'WH1';
                 $incForm = $incLeg['MGECD_DESC'] ?? 'INC-SHP';
 
-                $t_rcv_detail = T_RCV_DETAIL::on($this->dedicatedConnection)
-                    ->leftJoin('T_RCV_HEAD', 'id_header', '=', 'T_RCV_HEAD.id')
-                    ->whereNull('T_RCV_DETAIL.deleted_at')
-                    ->select('T_RCV_DETAIL.*', 'TRCV_RCVCD', 'TRCV_ISSUDT')
+                // THIS document's lines only - the old query joined the whole
+                // T_RCV_DETAIL table with no filter and posted every document.
+                $lines = T_RCV_DETAIL::on($conn)
+                    ->where('id_header', $head->id)
+                    ->where('branch', $head->TRCV_BRANCH)
+                    ->whereNull('deleted_at')
                     ->get();
-                $tobeSaved = [];
 
-                foreach ($t_rcv_detail as $r) {
-                    $exists = C_ITRN::on($this->dedicatedConnection)
+                $tobeSaved = [];
+                foreach ($lines as $r) {
+                    $exists = C_ITRN::on($conn)
                         ->where('CITRN_LOCCD', $incLoc)
-                        ->where('CITRN_DOCNO', $r->TRCV_RCVCD)
+                        ->where('CITRN_DOCNO', $head->TRCV_RCVCD)
                         ->where('CITRN_FORM', $incForm)
                         ->where('id_reff', $r->id)
                         ->exists();
 
-                    $lineConfirmed = T_RCV_BC_DETAIL::on($this->dedicatedConnection)
+                    // A line already carrying a barcode was posted by
+                    // confirmIncoming(); it must not be posted twice.
+                    $lineConfirmed = T_RCV_BC_DETAIL::on($conn)
                         ->where('TRCVBC_DETID', $r->id)
                         ->exists();
 
@@ -656,10 +878,10 @@ class ReceiveController extends Controller
                     }
 
                     $tobeSaved[] = [
-                        'CITRN_BRANCH' => Auth::user()->branch,
+                        'CITRN_BRANCH' => $head->TRCV_BRANCH,
                         'CITRN_LOCCD' => $incLoc,
-                        'CITRN_DOCNO' => $r->TRCV_RCVCD,
-                        'CITRN_ISSUDT' => $r->TRCV_ISSUDT,
+                        'CITRN_DOCNO' => $head->TRCV_RCVCD,
+                        'CITRN_ISSUDT' => $head->TRCV_ISSUDT,
                         'CITRN_FORM' => $incForm,
                         'CITRN_ITMCD' => $r->item_code,
                         'CITRN_ITMQT' => $r->quantity,
@@ -672,17 +894,17 @@ class ReceiveController extends Controller
                 }
 
                 if (!empty($tobeSaved)) {
-                    C_ITRN::on($this->dedicatedConnection)->insert(
-                        $tobeSaved
-                    );
+                    C_ITRN::on($conn)->insert($tobeSaved);
                 }
-                DB::connection($this->dedicatedConnection)->commit();
 
-                return ['message' => 'Submitted successfully'];
-            } else {
-            }
+                // returned_at is written here: the return only counts once its
+                // stock exists. A throw above rolls both back together.
+                $this->markReturnedLines($conn, $head, $lines->pluck('item_code')->all());
+
+                return ['message' => 'Submitted successfully', 'posted' => count($tobeSaved)];
+            });
         } catch (Exception $e) {
-            DB::rollBack();
+            // transaction() already rolled back; this is only the report.
             return response()->json([[$e->getMessage()]], 406);
         }
     }
@@ -781,10 +1003,18 @@ class ReceiveController extends Controller
         $bc = $gencode['success'] ? $gencode['data'] : null;
 
         if ($isIncrement) {
-            // ensure uniqueness when allocating
-            while ($bc && T_RCV_BC_DETAIL::on($this->dedicatedConnection)
+            // ensure uniqueness when allocating. The barcode is carried by both
+            // the registry and C_ITRN.id_reff; checking only the registry let a
+            // barcode that exists solely on stock rows (test/manual inserts) be
+            // handed out a second time.
+            while ($bc && (
+                T_RCV_BC_DETAIL::on($this->dedicatedConnection)
                 ->where('TRCVBC_BCCD', $bc)
-                ->exists()) {
+                ->exists()
+                || C_ITRN::on($this->dedicatedConnection)
+                ->where('id_reff', $bc)
+                ->exists()
+            )) {
                 $gencode = $this->getGencodeData('BCGENCODE', $this->dedicatedConnection, true)->getData(true);
                 $bc = $gencode['success'] ? $gencode['data'] : null;
             }
@@ -795,85 +1025,434 @@ class ReceiveController extends Controller
         ];
     }
 
+    /**
+     * Un-barcoded WH1 stock rows for an item, oldest first, locked for the
+     * caller's transaction.
+     *
+     * C_ITRN.id_reff is overloaded: on receive lines it holds the integer
+     * T_RCV_DETAIL id (set by submit/confirmIncoming), on barcoded stock it
+     * holds the barcode string. So "already labelled" is simply "id_reff is
+     * not null" - same rule transferRequestController::unbarcodedStock uses.
+     *
+     * Only positive rows count: OUT-SHP / OUT-TRF rows carry negative qty and
+     * used to be netted in, which drove the sum below zero for every company
+     * and made every create fail with "Stock not enough".
+     *
+     * Ownership is the full source key - item, document, form, location,
+     * branch - because a barcode labels stock that already exists at that
+     * exact key. There is deliberately no item-only, item+location, or
+     * guessed-form fallback: those let one document's stock be labelled by
+     * another document's request.
+     *
+     * lockForUpdate matters: a barcode is a label on stock that already exists,
+     * so two concurrent creates must not both see the same rows and stamp the
+     * same physical quantity twice. Callers must already be in a transaction.
+     */
+    private function lockUnbarcodedStock(string $item, string $docNo, string $form, string $loc, string $branch)
+    {
+        return C_ITRN::on($this->dedicatedConnection)
+            ->where('CITRN_ITMCD', $item)
+            ->where('CITRN_DOCNO', $docNo)
+            ->where('CITRN_FORM', $form)
+            ->where('CITRN_LOCCD', $loc)
+            ->where('CITRN_BRANCH', $branch)
+            // Adjustment documents are not receipts - see NON_RECEIVING_FORMS.
+            ->whereNotIn('CITRN_FORM', self::NON_RECEIVING_FORMS)
+            ->whereNull('id_reff')
+            ->where('CITRN_ITMQT', '>', 0)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+    }
+
+    /**
+     * Split a pool row's money amount between the labelled portion and the
+     * remainder that stays on the original row.
+     *
+     * Conservation, not recomputation: `PRCAMT == PRCPER * ITMQT` does not hold
+     * for every pool row (jatcv C_ITRN.id=420 is a TRF-OUT row carrying qty +1
+     * and amount -1222221), so deriving the amount from the price would silently
+     * restate money - and flip that negative amount positive. The remainder is a
+     * share of the original amount; the labelled part is
+     * `original - remainder`, so the two halves sum back to the original by
+     * construction.
+     *
+     * Arithmetic is exact: CITRN_PRCAMT has numeric scale 2, so every amount is
+     * held as an integer number of cents and the share is computed with integer
+     * arithmetic only. `original * unlabeled / avail` is decomposed as
+     * `q*unlabeled + r*unlabeled/avail` (q, r from the intdiv/mod split against
+     * avail) so no intermediate exceeds the original amount and `r*unlabeled`
+     * stays under avail^2, which fits in an int64 for the double(8,2) qty
+     * column. Rounding is half away from zero, at the cent boundary.
+     * No bcmath/gmp dependency: neither is in composer.json.
+     */
+    private static function splitAmount($originalAmount, float $take, float $avail): array
+    {
+        $toCents = fn(float $v): int => (int) round($v * 100);
+
+        $original  = $toCents((float) $originalAmount);
+        $availC    = $toCents($avail);
+        // Column scale is 2, so a positive qty is >= 1 cent; the guard keeps a
+        // sub-cent value from dividing by zero instead of failing the request.
+        if ($availC <= 0) {
+            return [$original / 100, 0.0];
+        }
+        $unlabeled = $availC - $toCents($take);
+
+        $q = intdiv($original, $availC);
+        $r = $original % $availC;
+        $p = $r * $unlabeled;
+        // round(abs(p) / availC), half away from zero, keeping p's sign.
+        $remainder = $q * $unlabeled
+            + intdiv(abs($p) * 2 + $availC, 2 * $availC) * ($p < 0 ? -1 : 1);
+
+        return [($original - $remainder) / 100, $remainder / 100];
+    }
+
+    /**
+     * Source pools the direct-barcode picker may offer.
+     *
+     * READ-ONLY by contract: no lock, no write, no transaction. The submit path
+     * (saveDirectBarcode) re-checks availability under lockForUpdate, so this is
+     * a hint list, never a reservation.
+     *
+     * The predicate is deliberately the same four conditions as
+     * lockUnbarcodedStock() - same branch, same location, same id_reff IS NULL,
+     * same qty > 0 - so anything shown here is a valid submit candidate. A pool
+     * is the full ownership key (docno, form, item, location, branch); the item
+     * is not summed across documents because one document's stock may not be
+     * labelled by another document's request.
+     *
+     * branch and location come from the server (Auth::user()->branch and the
+     * WH1 warehouse saveDirectBarcode uses); client input for them is ignored.
+     */
+    function unbarcodedSourcePools(Request $request)
+    {
+        $branch = Auth::user()->branch;
+        $loc    = 'WH1';
+        $term   = trim((string) $request->input('q', ''));
+        $page   = max(1, (int) $request->input('page', 1));
+        $size   = (int) $request->input('per_page', 100);
+        $size   = $size > 0 && $size <= 500 ? $size : 100;
+
+        $query = DB::connection($this->dedicatedConnection)->table('C_ITRN')
+            ->leftJoin('M_ITM', function ($join) {
+                $join->on('C_ITRN.CITRN_ITMCD', '=', 'M_ITM.MITM_ITMCD')
+                    ->on('C_ITRN.CITRN_BRANCH', '=', 'M_ITM.MITM_BRANCH');
+            })
+            ->where('C_ITRN.CITRN_BRANCH', $branch)
+            ->where('C_ITRN.CITRN_LOCCD', $loc)
+            // ADJ-INC / ADJ-OUT are adjustments, not a legal barcode source.
+            ->whereNotIn('C_ITRN.CITRN_FORM', self::NON_RECEIVING_FORMS)
+            ->whereNull('C_ITRN.id_reff')
+            ->where('C_ITRN.CITRN_ITMQT', '>', 0)
+            ->when($term !== '', function ($w) use ($term) {
+                $w->where(function ($f) use ($term) {
+                    $f->where('C_ITRN.CITRN_DOCNO', 'like', "%{$term}%")
+                        ->orWhere('C_ITRN.CITRN_ITMCD', 'like', "%{$term}%")
+                        ->orWhere('M_ITM.MITM_ITMNM', 'like', "%{$term}%");
+                });
+            })
+            ->groupBy(
+                'C_ITRN.CITRN_DOCNO',
+                'C_ITRN.CITRN_FORM',
+                'C_ITRN.CITRN_ITMCD',
+                'C_ITRN.CITRN_LOCCD',
+                'C_ITRN.CITRN_BRANCH'
+            )
+            ->select(
+                'C_ITRN.CITRN_DOCNO as source_docno',
+                'C_ITRN.CITRN_FORM as source_form',
+                'C_ITRN.CITRN_ITMCD as item_code',
+                'C_ITRN.CITRN_LOCCD as location',
+                'C_ITRN.CITRN_BRANCH as branch',
+                // Aggregated, not grouped: the name is a display attribute and
+                // grouping by it would break ONLY_FULL_GROUP_BY portability.
+                DB::raw('MAX(M_ITM.MITM_ITMNM) as item_name'),
+                DB::raw('SUM(C_ITRN.CITRN_ITMQT) as available_qty'),
+                DB::raw('MIN(C_ITRN.CITRN_ISSUDT) as entry_date')
+            )
+            ->orderBy('entry_date')
+            ->orderBy('source_docno');
+
+        return $query->paginate($size, ['*'], 'page', $page);
+    }
+
     function saveDirectBarcode(Request $request)
     {
-
         ini_set('max_execution_time', 700);
+
+        // A barcode labels stock that already exists. The request must name the
+        // exact source pool: source_docno + source_form are SOURCE identifiers,
+        // never the generated barcode and never the destination form (BC-DIRECT).
         $validator = Validator::make($request->all(), [
-            'TRCV_RCVCD' => 'required',
-            'det.*.item_code' => 'required|string',
-            'det.*.quantity' => 'required|numeric',
-            'det.*.unit_price' => 'required|numeric',
+            'source_docno' => 'required|string',
+            'source_form' => 'required|string',
+            'item_code' => 'required|string',
+            'quantity' => 'required|numeric|gt:0',
         ]);
 
         if ($validator->fails()) {
             return response()->json($validator->errors(), 406);
         }
 
-        $det = collect($request->det);
+        $sourceDocNo = trim((string) $request->source_docno);
+        $sourceForm  = trim((string) $request->source_form);
+        $itemCode    = (string) $request->item_code;
 
-        // Validate each item has enough *un-barcoded* stock at WH1.
-        $det->groupBy('item_code')->each(function ($lines, $itemCode) {
-            $totalStock = C_ITRN::on($this->dedicatedConnection)
-                ->where('CITRN_ITMCD', $itemCode)
-                ->where('CITRN_LOCCD', 'WH1')
-                ->sum('CITRN_ITMQT');
+        // Blank-but-present values must fail like missing ones: `required`
+        // rejects "" but lets a whitespace-only string through.
+        if ($sourceDocNo === '' || $sourceForm === '') {
+            return response()->json([
+                'source' => ['source_docno and source_form must not be blank'],
+            ], 406);
+        }
 
-            $alreadyBarcoded = C_ITRN::on($this->dedicatedConnection)
-                ->where('CITRN_ITMCD', $itemCode)
-                ->where('CITRN_LOCCD', 'WH1')
-                ->whereNotNull('id_reff')
-                ->sum('CITRN_ITMQT');
+        $branch = Auth::user()->branch;
+        $loc    = 'WH1';
 
-            $requested = (float) $lines->sum('quantity');
-            $outstanding = $totalStock - $alreadyBarcoded;
+        // Quantities are held in minor units (column scale 2) so allocation is
+        // exact instead of drifting through float subtraction.
+        $requestedC = (int) round((float) $request->quantity * 100);
+        if ($requestedC <= 0) {
+            return response()->json([
+                'quantity' => ['Quantity must be greater than zero'],
+            ], 406);
+        }
 
-            if ($requested > $outstanding) {
-                abort(response()->json([
-                    'item_code' => [
-                        "Stock not enough for item {$itemCode}. Outstanding (un-barcoded) stock: {$outstanding}, requested: {$requested}"
-                    ]
-                ], 406));
-            }
-        });
-
-        DB::connection($this->dedicatedConnection)->beginTransaction();
+        $conn = DB::connection($this->dedicatedConnection);
+        $conn->beginTransaction();
 
         try {
-            foreach ($det as $key => $value) {
-                $bc = $this->checkLastBarcode(true)['lastBarcode'];
-
-                // Real WH1 stock linked to the barcode
-                C_ITRN::on($this->dedicatedConnection)->create([
-                    'CITRN_BRANCH' => Auth::user()->branch,
-                    'CITRN_LOCCD' => 'WH1',
-                    'CITRN_DOCNO' => $request->TRCV_RCVCD,
-                    'CITRN_ISSUDT' => date('Y-m-d H:i:s'),
-                    'CITRN_FORM' => 'BC-DIRECT',
-                    'CITRN_ITMCD' => $value['item_code'],
-                    'CITRN_ITMQT' => $value['quantity'],
-                    'CITRN_PRCPER' => $value['unit_price'],
-                    'CITRN_PRCAMT' => $value['unit_price'] * $value['quantity'],
-                    'created_by' => Auth::user()->nick_name,
-                    'created_at' => date('Y-m-d H:i:s'),
-                    'id_reff' => $bc,
-                ]);
-
-                // Barcode registry record
-                T_RCV_BC_DETAIL::on($this->dedicatedConnection)->create([
-                    'TRCVBC_BCCD' => $bc,
-                    'TRCVBC_DOCNO' => $request->TRCV_RCVCD,
-                    'TRCVBC_BCQT' => $value['quantity'],
-                    'TRCVBC_DETID' => null,
-                ]);
+            // Availability is recomputed here, under the row locks - never
+            // summed beforehand on unlocked rows.
+            $rows = $this->lockUnbarcodedStock($itemCode, $sourceDocNo, $sourceForm, $loc, $branch);
+            $availableC = 0;
+            foreach ($rows as $row) {
+                $availableC += (int) round((float) $row->CITRN_ITMQT * 100);
             }
 
-            DB::connection($this->dedicatedConnection)->commit();
-        } catch (Exception $e) {
-            DB::connection($this->dedicatedConnection)->rollBack();
+            if ($rows->isEmpty() || $availableC < $requestedC) {
+                $conn->rollBack();
+                return response()->json([
+                    'item_code' => [
+                        "Stock not enough for item {$itemCode} on {$sourceForm} {$sourceDocNo} at {$loc}. "
+                        . 'Un-barcoded (source-owned) stock: ' . ($availableC / 100)
+                        . ', requested: ' . ($requestedC / 100),
+                    ],
+                ], 406);
+            }
+
+            $bc = $this->checkLastBarcode(true)['lastBarcode'];
+            if (empty($bc)) {
+                throw new Exception('Barcode generator returned no value');
+            }
+
+            // Consume the locked pool: each touched source row is split into a
+            // labelled portion (new row carrying id_reff) plus a remainder that
+            // stays un-barcoded on the original row. No net-new inventory.
+            $remainingC = $requestedC;
+            foreach ($rows as $row) {
+                if ($remainingC <= 0) {
+                    break;
+                }
+
+                $rowC   = (int) round((float) $row->CITRN_ITMQT * 100);
+                $takeC  = min($remainingC, $rowC);
+                [$takeAmt, $restAmt] = self::splitAmount((float) $row->CITRN_PRCAMT, $takeC / 100, $rowC / 100);
+
+                C_ITRN::on($this->dedicatedConnection)->create([
+                    'CITRN_BRANCH' => $row->CITRN_BRANCH,
+                    'CITRN_LOCCD'  => $row->CITRN_LOCCD,
+                    'CITRN_DOCNO'  => $row->CITRN_DOCNO,
+                    'CITRN_ISSUDT' => $row->CITRN_ISSUDT,
+                    'CITRN_FORM'   => 'BC-DIRECT',
+                    'CITRN_ITMCD'  => $row->CITRN_ITMCD,
+                    'CITRN_ITMQT'  => $takeC / 100,
+                    'CITRN_PRCPER' => $row->CITRN_PRCPER,
+                    'CITRN_PRCAMT' => $takeAmt,
+                    'created_by'   => Auth::user()->nick_name,
+                    'created_at'   => date('Y-m-d H:i:s'),
+                    'id_reff'      => $bc,
+                ]);
+
+                if ($takeC === $rowC) {
+                    // Fully labelled: no remainder left on the source row.
+                    C_ITRN::on($this->dedicatedConnection)->where('id', $row->id)->delete();
+                } else {
+                    C_ITRN::on($this->dedicatedConnection)->where('id', $row->id)->update([
+                        'CITRN_ITMQT'  => ($rowC - $takeC) / 100,
+                        'CITRN_PRCAMT' => $restAmt,
+                        'updated_by'   => Auth::user()->nick_name,
+                    ]);
+                }
+
+                $remainingC -= $takeC;
+            }
+
+            if ($remainingC !== 0) {
+                throw new Exception('Allocation did not cover the requested quantity');
+            }
+
+            // Barcode registry record. TRCVBC_DOCNO keeps the source document
+            // (provenance); destination form stays BC-DIRECT-only in C_ITRN.
+            T_RCV_BC_DETAIL::on($this->dedicatedConnection)->create([
+                'TRCVBC_BCCD'  => $bc,
+                'TRCVBC_DOCNO' => $sourceDocNo,
+                'TRCVBC_BCQT'  => $requestedC / 100,
+                'TRCVBC_DETID' => null,
+            ]);
+
+            $conn->commit();
+        } catch (\Throwable $e) {
+            $conn->rollBack();
             return response()->json([[$e->getMessage()]], 406);
         }
 
-        return ['MSG' => 'Barcode saved successfully'];
+        return ['MSG' => 'Barcode saved successfully', 'TRCVBC_BCCD' => $bc];
+    }
+
+    /**
+     * Debit Order (purchase-side) PDF for one receive document.
+     *
+     * Sources: T_RCV_HEAD (document), T_RCV_DETAIL + M_ITM (items),
+     * M_SUP (vendor name/address/phone), T_PCHORDHEAD keyed by
+     * TRCV_REFFNO (purchase rep TPCHORD_ATTN, schedule date TPCHORD_DLVDT),
+     * T_PCHORDDETA (ordered qty). TPCHORD_DLVDT is NULL on every staging row,
+     * so Schedule Date renders empty there - it is read, not invented.
+     */
+    function debitOrder($id)
+    {
+        $documentId = base64_decode($id);
+
+        $header = T_RCV_HEAD::on($this->dedicatedConnection)
+            ->where('id', $documentId)
+            ->where('TRCV_BRANCH', Auth::user()->branch)
+            ->whereNull('deleted_at')
+            ->first();
+
+        if (!$header) {
+            abort(404, 'Receive document not found');
+        }
+
+        $vendor = M_SUP::on($this->dedicatedConnection)
+            ->where('MSUP_SUPCD', $header->TRCV_SUPCD)
+            ->where('MSUP_BRANCH', $header->TRCV_BRANCH)
+            ->first();
+
+        // Retur: TRCV_SUPCD berisi kode customer, bukan supplier.
+        $customer = null;
+        if (!$vendor) {
+            $customer = M_CUS::on($this->dedicatedConnection)
+                ->where('MCUS_CUSCD', $header->TRCV_SUPCD)
+                ->where('MCUS_BRANCH', $header->TRCV_BRANCH)
+                ->whereNull('deleted_at')
+                ->first();
+        }
+        $isReturn = (bool) $customer;
+
+        $purchaseOrder = T_PCHORDHEAD::on($this->dedicatedConnection)
+            ->where('TPCHORD_PCHCD', $header->TRCV_REFFNO)
+            ->where('TPCHORD_BRANCH', $header->TRCV_BRANCH)
+            ->first();
+
+        $items = T_RCV_DETAIL::on($this->dedicatedConnection)
+            ->select(
+                'T_RCV_DETAIL.item_code',
+                'MITM_ITMNM',
+                'MITM_STKUOM',
+                'T_RCV_DETAIL.quantity',
+                'T_RCV_DETAIL.unit_price',
+                DB::raw('TPCHORDDETA_ITMQT as ordered')
+            )
+            ->leftJoin('M_ITM', function ($join) {
+                $join->on('T_RCV_DETAIL.item_code', '=', 'MITM_ITMCD')
+                    ->on('T_RCV_DETAIL.branch', '=', 'MITM_BRANCH');
+            })
+            ->leftJoin('T_PCHORDDETA', function ($join) use ($header) {
+                $join->on('TPCHORDDETA_ITMCD', '=', 'T_RCV_DETAIL.item_code')
+                    ->on('TPCHORDDETA_BRANCH', '=', 'T_RCV_DETAIL.branch')
+                    ->where('TPCHORDDETA_PCHCD', '=', $header->TRCV_REFFNO)
+                    ->whereNull('T_PCHORDDETA.deleted_at');
+            })
+            ->where('T_RCV_DETAIL.id_header', $documentId)
+            ->where('T_RCV_DETAIL.branch', $header->TRCV_BRANCH)
+            ->whereNull('T_RCV_DETAIL.deleted_at')
+            ->get();
+
+        $barcode = DNS1D::getBarcodePNG($header->TRCV_RCVCD, 'C39+', 1, 40);
+
+        // Signature names come from the Receipt Approval block in
+        // Company > Company Profile (M_GENCODE APPROVAL_SETUP_RECEIPT) - the same
+        // mechanism quotation/PO/SJ use. isOwnApproval resolves to the user who
+        // created the document (created_by nick_name), exactly like
+        // QuotationController and PurchaseController - not whoever is printing.
+        // A username entry or supplier/customer is the receiver.
+        // No setup row = both lines blank, never a failed print.
+        $receiptApproval = $this->getGencode(
+            base64_encode('APPROVAL_SETUP'),
+            base64_encode('receipt'),
+            Crypt::encryptString($this->dedicatedConnection)
+        );
+
+        $signPembuat = '';
+        $signPenerima = '';
+        $signRemarks = '';
+        foreach (json_decode($receiptApproval['MGECD_DESC'] ?? '[]', true) ?: [] as $entry) {
+            if (!empty($entry['isEmptyApproval'])) {
+                continue; // deliberately unsigned
+            }
+
+            if (!empty($entry['isOwnApproval'])) {
+                if ($signPembuat === '') {
+                    $creatorNick = $header->created_by ?: $header->TRCV_SUBMITTED_BY;
+                    $signPembuat = optional(User::where('nick_name', $creatorNick)->first())->name
+                        ?: ($creatorNick ?? '');
+                }
+                continue;
+            }
+
+            $approverName = null;
+            if (!empty($entry['isSupplierOrCustApproval'])) {
+                $approverName = $isReturn ? ($customer->MCUS_CUSNM ?? '') : ($vendor->MSUP_SUPNM ?? '');
+            } elseif (!empty($entry['username'])) {
+                $approverName = optional(User::where('id', $entry['username'])->first())->name;
+            }
+
+            if (!empty($approverName) && $signPenerima === '') {
+                $signPenerima = $approverName;
+                $signRemarks = $entry['remarks'] ?? '';
+            }
+        }
+
+        $pdf = Pdf::loadView('pdf.debitOrder', [
+            'header' => $header,
+            'items' => $items,
+            'barcode' => $barcode,
+            'isReturn' => $isReturn,
+            'partyLabel' => $isReturn ? 'Customer' : 'Vendor',
+            'vendorName' => $isReturn ? ($customer->MCUS_CUSNM ?? '') : ($vendor->MSUP_SUPNM ?? ''),
+            'vendorAddress' => array_values(array_filter(
+                $isReturn ? [$customer->MCUS_ADDR1 ?? ''] : [$vendor->MSUP_ADDR1 ?? '']
+            )),
+            'vendorTel' => ($isReturn ? ($customer->MCUS_TELNO ?? '') : ($vendor->MSUP_TELNO ?? '')),
+            'vendorFax' => $vendor->MSUP_FAXNO ?? '',
+            'purchaseRep' => $header->TRCV_SUBMITTED_BY ?: ($header->created_by ?? ''),
+            'scheduleDate' => $purchaseOrder->TPCHORD_DLVDT ?? '',
+            'page' => '1',
+            'printedAt' => date('d-m-Y H:i'),
+            'fillerRows' => 0,
+            'signPembuat' => $signPembuat,
+            'signPenerima' => $signPenerima,
+            'signRemarks' => $signRemarks,
+        ])->setPaper('a4');
+
+        $pdf->render();
+
+        $dompdf = $pdf->getDomPDF();
+        $pageCount = $dompdf->getCanvas()->get_page_count();
+
+        return $pdf->download('debit-order-' . preg_replace('/[^A-Za-z0-9]+/', '-', $header->TRCV_RCVCD) . '.pdf')
+            ->header('X-PDF-Pages', (string) $pageCount);
     }
 }

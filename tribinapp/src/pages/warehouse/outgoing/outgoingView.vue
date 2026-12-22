@@ -144,6 +144,16 @@ const columns = ref([
     sortable: true,
     align: "left",
   },
+  {
+    // A row stands for a whole document, so the contents have to be readable
+    // here -- otherwise the warehouse sees "qty 4" and cannot tell three
+    // gensets from three gensets plus a meal allowance.
+    name: "itemSummary",
+    label: "Item",
+    field: "itemSummary",
+    sortable: false,
+    align: "left",
+  },
 ]);
 const loading = ref(false);
 const filterCol = ref("");

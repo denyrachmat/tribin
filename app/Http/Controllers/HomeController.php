@@ -14,27 +14,77 @@ use App\Models\T_SLO_DRAFT_HEAD;
 use App\Models\T_SLOHEAD;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use App\Models\T_SRV_HEAD;
 use App\Models\T_SRV_DET;
+use App\Traits\StockAdjustmentTraits;
+use App\Traits\StockTakeApprovalTraits;
 use App\Models\T_LOC_REQ;
 
 class HomeController extends Controller
 {
+    use StockAdjustmentTraits, StockTakeApprovalTraits;
+
     protected $dedicatedConnection;
     public function __construct()
     {
-        if (isset($_COOKIE['CGID'])) {
-            $this->dedicatedConnection = $_COOKIE['CGID'] === '-' ? '-' : Crypt::decryptString($_COOKIE['CGID']);
-        } else {
-            $this->dedicatedConnection = '-';
-        }
+        // CompanyConnection::resolve() decrypts the cookie and only returns a
+        // name that exists in config('database.connections'). A malformed,
+        // unknown or absent cookie resolves to null and falls back to the '-'
+        // sentinel, which is itself a real COMPANY_GROUP_ACCESSES.connection
+        // value. Never let a DecryptException escape the constructor: it would
+        // 500 before the auth middleware could redirect.
+        $this->dedicatedConnection = \App\Support\CompanyConnection::resolve($_COOKIE['CGID'] ?? '') ?? '-';
     }
+    /**
+     * The active company connection, from the encrypted session cookie only.
+     * Mirrors CompanyGroupController::activeConnection().
+     */
+    private function activeConnection(): ?string
+    {
+        return \App\Support\CompanyConnection::resolve($_COOKIE['CGID'] ?? '');
+    }
+
+    /**
+     * The connection for this request's data queries, or a 400 before any query
+     * runs. Never falls back to the default connection: '-' is a data sentinel,
+     * not a connection name, and the default db belongs to another company
+     * group - reading it would show the wrong tenant's rows.
+     *
+     * Returns a JSON 400 instead of abort(400) because every caller here is an
+     * API endpoint consumed by axios or $.ajax with dataType 'json'; an HTML
+     * error page is unreadable there. Callers follow the file's existing
+     * `if (!is_...) return` idiom.
+     *
+     * The '-' sentinel stays usable as a COMPANY_GROUP_ACCESSES lookup key
+     * (getRoleBasedOnCompanyGroup) - it is only ever rejected as a connection.
+     */
+    private function requireDedicatedConnection()
+    {
+        $connection = $this->activeConnection();
+
+        if ($connection === null) {
+            return response()->json(['message' => 'No company group selected. Pick a company group and try again.'], 400);
+        }
+
+        return $connection;
+    }
+
     function index()
     {
+        // The auth middleware normally catches this, but index() dereferences
+        // Auth::user() below, so a logged-out request must redirect here too
+        // instead of throwing on null.
+        if (!Auth::check()) {
+            return redirect()->route('login')->withErrors(['message' => 'Session expired. Please log in again.']);
+        }
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        // The resolver logs the user out and returns a RedirectResponse when the
+        // cookie names a CG with no access row. Pass it through untouched.
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         $Branches = M_BRANCH::select('MBRANCH_NM')->where('MBRANCH_CD', Auth::user()->branch)->first();
         return view('tribinapp_layouthome', ['routeApp' => 'dashboard', 'activeRoleDescription' => $activeRole['name'], 'BranchName' => $Branches ? $Branches->MBRANCH_NM : '-']);
         // return view('home', ['activeRoleDescription' => $activeRole['name'], 'BranchName' => $Branches ? $Branches->MBRANCH_NM : '-']);
@@ -42,6 +92,12 @@ class HomeController extends Controller
 
     function supportDashboard()
     {
+        $connection = $this->requireDedicatedConnection();
+        if (!is_string($connection)) {
+            return $connection;
+        }
+        $this->dedicatedConnection = $connection;
+
         $data = [];
 
         # Quotation yang sudah dibuat
@@ -91,6 +147,12 @@ class HomeController extends Controller
 
     function notifications()
     {
+        $connection = $this->requireDedicatedConnection();
+        if (!is_string($connection)) {
+            return $connection;
+        }
+        $this->dedicatedConnection = $connection;
+
         $dataTobeApproved = $dataPurchaseRequestTobeUpproved = [];
         $dataApproved = $dataPurchaseRequestApproved = [];
         $dataSalesOrderDraftTobeProcessed = [];
@@ -100,6 +162,9 @@ class HomeController extends Controller
         $UnApprovedSPK = [];
         $unapproveService = [];
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {
             # Query untuk data Quotation
             $RSDetail = DB::connection($this->dedicatedConnection)->table('T_QUODETA')
@@ -288,6 +353,17 @@ class HomeController extends Controller
             $unapproveServiceDone = [];
         }
 
+        # Stock Take / Stock Adjustment batches awaiting approval. Guarded to the
+        # roles that hold both BC and CH menus (measured on staging: the same 7
+        # roles granted BCCF), because a badge you cannot click through to the
+        # approval page is noise.
+        $stockAdjustPending = [];
+        $stockTakePending = [];
+        if (in_array($activeRole['code'], ['root', 'warehouse_adm', 'purchasing', 'pos_adm', 'srv_bo_staff', 'srv_staff', 'marketing'])) {
+            $stockAdjustPending = $this->adjustmentBatches($this->dedicatedConnection, Auth::user()->branch, 'PENDING_APPROVAL');
+            $stockTakePending = $this->stockTakeBatches($this->dedicatedConnection, Auth::user()->branch, 'PENDING_APPROVAL');
+        }
+
         return [
             'data' => $dataTobeApproved,
             'dataApproved' => $dataApproved,
@@ -301,6 +377,8 @@ class HomeController extends Controller
             'dataUnApprovedService' => $unapproveService,
             'dataUnApprovedServiceTrf' => $unapproveServiceTrf,
             'dataUnApprovedServiceDone' => $unapproveServiceDone,
+            'dataStockAdjustPending' => $stockAdjustPending,
+            'dataStockTakePending' => $stockTakePending,
             'role' => $activeRole
         ];
     }
@@ -309,6 +387,9 @@ class HomeController extends Controller
     {
         $data = $PurchaseRequest = $PurchaseOrder = $SPKData = [];
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
 
         // return $activeRole;
         if (in_array($activeRole['code'], ['accounting', 'director', 'manager', 'general_manager'])) {
@@ -377,6 +458,9 @@ class HomeController extends Controller
     function newDirNotif()
     {
         $activeRole = CompanyGroupController::getRoleBasedOnCompanyGroup($this->dedicatedConnection);
+        if (!is_array($activeRole)) {
+            return $activeRole;
+        }
 
         $hasil = [];
         if (in_array($activeRole['code'], ['root', 'accounting', 'director', 'manager', 'general_manager'])) {

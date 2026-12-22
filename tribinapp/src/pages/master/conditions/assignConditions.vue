@@ -46,6 +46,7 @@
                 <q-tooltip>Add more conditions</q-tooltip>
               </q-btn>
               <q-btn
+                v-if="isRoot"
                 outline
                 color="orange"
                 icon="send"
@@ -177,6 +178,24 @@ const mode = ref("new");
 const loading = ref(false);
 const condType = ref('quo')
 const $q = useQuasar();
+
+/**
+ * Cosmetic only: the server-side role guard in CompanyGroupController::
+ * transferData() is the real control, this just hides the button.
+ */
+const loggedUser = (() => {
+  const raw =
+    document.cookie
+      .split("; ")
+      .find((row) => row.startsWith("user_det="))
+      ?.split("=")[1] || "";
+  try {
+    return raw ? JSON.parse(decodeURIComponent(raw)) : {};
+  } catch (e) {
+    return {};
+  }
+})();
+const isRoot = computed(() => loggedUser.role === "root");
 
 const { dialogRef, onDialogHide, onDialogOK, onDialogCancel } =
   useDialogPluginComponent();
@@ -331,6 +350,8 @@ const saveData = () => {
 };
 
 const transferAllDataToCG = () => {
+  if (!isRoot.value) return;
+
   $q.dialog({
     component: exportDataView,
     componentProps: {

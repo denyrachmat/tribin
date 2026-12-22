@@ -272,7 +272,7 @@
                           emit-value
                           map-options
                           :loading="loading"
-                          @update:model-value="(val) => onSelectItem(val, idx)"
+                          @update:model-value="(val) => { onSelectItem(val, idx); resolveLineDiscount(idx); }"
                         >
                         </q-select>
                       </q-item-label>
@@ -311,6 +311,7 @@
                           filled
                           v-model="items.price"
                           :loading="loading"
+                          @update:model-value="() => onLineNumbersChanged(idx)"
                         >
                           <template v-slot:append>
                             <q-btn
@@ -328,7 +329,69 @@
                     </q-item-section>
                     <q-item-section>
                       <q-item-label>
-                        <q-input dense label="Qty" filled v-model="items.qty" :loading="loading" />
+                        <q-input dense label="Qty" filled v-model="items.qty" :loading="loading" @update:model-value="() => onLineNumbersChanged(idx)" />
+                      </q-item-label>
+                    </q-item-section>
+                    <q-item-section>
+                      <q-item-label>
+                        <q-input
+                          prefix="Rp"
+                          dense
+                          label="Discount"
+                          filled
+                          :model-value="items.discount.input"
+                          :loading="items.discount.loading"
+                          :error="!!items.discount.error"
+                          :error-message="items.discount.error"
+                          @update:model-value="(val) => onDiscountInput(val, idx)"
+                          @blur="() => onDiscountBlur(idx)"
+                        />
+                        <div class="row items-center q-gutter-xs q-pt-xs">
+                          <q-badge :color="discView(items.discount).color" :text-color="discView(items.discount).textColor">
+                            {{ discView(items.discount).label }}
+                            <q-tooltip>{{ discView(items.discount).hint }}</q-tooltip>
+                          </q-badge>
+                          <span class="text-caption">Net: Rp {{ fmt(lineNet(items)) }}</span>
+                          <q-btn
+                            round
+                            dense
+                            flat
+                            icon="receipt_long"
+                            :disable="!hasParts(items.discount)"
+                            @click="onToggleParts(idx)"
+                          >
+                            <q-tooltip>Parts breakdown (what the engine offered)</q-tooltip>
+                          </q-btn>
+                          <q-btn
+                            round
+                            dense
+                            flat
+                            icon="block"
+                            color="grey"
+                            @click="onClearDiscount(idx)"
+                          >
+                            <q-tooltip>Clear the discount on this line (saves an explicit 0)</q-tooltip>
+                          </q-btn>
+                          <q-btn
+                            round
+                            dense
+                            flat
+                            icon="undo"
+                            :disable="items.discount.state === DISC_STATE.RESOLVED"
+                            @click="onRevertDiscount(idx)"
+                          >
+                            <q-tooltip>Revert to the resolved discount</q-tooltip>
+                          </q-btn>
+                        </div>
+                        <div v-if="partsOpen[idx] && shownParts(items.discount).length">
+                          <div
+                            v-for="(p, pIdx) in shownParts(items.discount)"
+                            :key="pIdx"
+                            class="text-caption"
+                          >
+                            {{ p.code }} ({{ p.src }}/{{ p.type }} {{ p.value }}) : Rp {{ fmt(p.amount) }}
+                          </div>
+                        </div>
                       </q-item-label>
                     </q-item-section>
                     <q-item-section
@@ -396,6 +459,26 @@ import quotationBankChoose from "./quotationBankChoose.vue";
 import priceManageIndex from "src/pages/master/price/priceManageIndex.vue";
 import priceChooser from "src/pages/master/price/priceChooser.vue";
 
+import {
+  DISC_STATE,
+  applyResolved,
+  clearDiscount,
+  createLineDiscount,
+  discStateView,
+  fromStoredRow,
+  isInvalid,
+  markError,
+  markLoading,
+  netOf,
+  onBlur,
+  partsToShow,
+  hasPartsToShow,
+  payloadFor,
+  revertToResolved,
+  round2,
+  setOverride,
+} from "./lineDiscount.mjs";
+
 const $q = useQuasar();
 
 const store = masterDataStore();
@@ -446,6 +529,76 @@ const quotationType = ref(1);
 const quotationServPrice = ref(0);
 const payment = ref([]);
 const listSavedItems = ref([]);
+const partsOpen = ref({});
+
+// ---- per-line discount state (lineDiscount.mjs owns the transitions) --------
+const discView = (d) => discStateView(d);
+const shownParts = (d) => partsToShow(d);
+const hasParts = (d) => hasPartsToShow(d);
+const fmt = (n) => String(Number(n || 0));
+const lineNet = (line) => netOf(line.discount, line.price, line.qty);
+const onToggleParts = (idx) => {
+  partsOpen.value[idx] = !partsOpen.value[idx];
+};
+const onDiscountInput = (val, idx) => {
+  const line = listSavedItems.value[idx];
+  const gross = round2((Number(line.price) || 0) * (Number(line.qty) || 0));
+  listSavedItems.value[idx] = { ...line, discount: setOverride(line.discount, val, gross) };
+};
+const onDiscountBlur = (idx) => {
+  const line = listSavedItems.value[idx];
+  listSavedItems.value[idx] = { ...line, discount: onBlur(line.discount) };
+};
+const onClearDiscount = (idx) => {
+  const line = listSavedItems.value[idx];
+  listSavedItems.value[idx] = { ...line, discount: clearDiscount(line.discount) };
+};
+const onRevertDiscount = (idx) => {
+  const line = listSavedItems.value[idx];
+  listSavedItems.value[idx] = { ...line, discount: revertToResolved(line.discount) };
+};
+// Resolve one line's discount from the engine and adopt the figure. Each call
+// carries a reqId so a slow answer for a previous item cannot overwrite the
+// current line.
+const resolveLineDiscount = async (idx) => {
+  const line = listSavedItems.value[idx];
+  if (!line || !line.item) return;
+  const gross = round2((Number(line.price) || 0) * (Number(line.qty) || 0));
+  const reqId = (line.discount.reqId || 0) + 1;
+  listSavedItems.value[idx] = { ...line, discount: markLoading(line.discount, true, reqId) };
+  await api_web
+    .post("discount/preview-line", {
+      MCUS_CUSCD: quotationCustomerCode.value,
+      MITM_ITMCD: line.item,
+      gross,
+    })
+    .then((response) => {
+      const cur = listSavedItems.value[idx];
+      if (!cur || cur.discount.reqId !== reqId) return;
+      listSavedItems.value[idx] = {
+        ...cur,
+        discount: applyResolved(cur.discount, {
+          amount: response.data.discount,
+          parts: response.data.parts,
+          gross,
+          source: "engine",
+        }),
+      };
+    })
+    .catch((e) => {
+      const cur = listSavedItems.value[idx];
+      if (!cur || cur.discount.reqId !== reqId) return;
+      listSavedItems.value[idx] = { ...cur, discount: markError(cur.discount, "Discount preview failed.") };
+    });
+};
+const onLineNumbersChanged = (idx) => {
+  const line = listSavedItems.value[idx];
+  // The stored snapshot is shown as-is; only a fresh (non-stored) line
+  // re-resolves when its numbers change underneath it.
+  if (line && line.discount && line.discount.source !== "stored") {
+    resolveLineDiscount(idx);
+  }
+};
 
 const chooseServiceID = ref("");
 const listServiceID = ref("");
@@ -557,6 +710,12 @@ const getSavedData = async (val) => {
           price: valDet.TQUODETA_PRC,
           electric: valDet.TQUODETA_ELECTRICITY,
           qty: valDet.TQUODETA_ITMQT,
+          // The SAVED snapshot, adopted as-is and NOT re-resolved: a later
+          // master-rate edit must not move a figure the customer already holds.
+          // fromStoredRow keeps NULL (legacy, never computed) sourceless so the
+          // backend still resolves it, and marks a real figure 'stored' so the
+          // re-save re-declares it (defect t_fb555c8d).
+          discount: fromStoredRow(valDet),
         });
       });
       console.log(response);
@@ -573,6 +732,7 @@ const onAddItemLine = () => {
     price: "",
     electric: "",
     qty: 1,
+    discount: createLineDiscount(),
   });
 };
 
@@ -674,6 +834,19 @@ const onSubmitData = async () => {
 
 const submitingData = async () => {
   loading.value = true;
+  // An invalid figure blocks OK rather than letting the backend reject the
+  // whole quotation on submit.
+  const badLine = listSavedItems.value.findIndex((line) =>
+    isInvalid(line.discount, line.price, line.qty)
+  );
+  if (badLine !== -1) {
+    loading.value = false;
+    $q.dialog({
+      title: "Invalid discount",
+      message: `Line ${badLine + 1}: ${listSavedItems.value[badLine].discount.error || "the discount exceeds the line gross."}`,
+    });
+    return;
+  }
   await api_web
     .post("quotationNew/saveAPI", {
       TQUO_QUOCD: quotationCode.value,
@@ -684,7 +857,17 @@ const submitingData = async () => {
       TQUO_PROJECT_LOCATION: quotationProjectLocation.value,
       TQUO_TYPE: quotationType.value,
       TQUO_SERVTRANS_COST: quotationServPrice.value,
-      DET: listSavedItems.value,
+      // Each line sends exactly what was confirmed: absent key = the backend
+      // resolves (fresh Auto), explicit discamt = override / clear / stored
+      // snapshot re-declared on a re-save.
+      DET: listSavedItems.value.map((line) => ({
+        item: line.item,
+        usage: line.usage,
+        price: line.price,
+        electric: line.electric,
+        qty: line.qty,
+        ...payloadFor(line.discount),
+      })),
       COND: quotationGroupConditions.value,
       CONDLIST: quotationConditions.value,
       PAYMENT: payment.value,
@@ -728,6 +911,7 @@ const onChooseService = async (val) => {
             price: valMapDet.TSRVF_PRC,
             electric: "",
             qty: valMapDet.TSRVF_QTY,
+            discount: createLineDiscount(),
           });
         });
       });
@@ -767,13 +951,37 @@ const onClickSearchPrice = async (item, idx) => {
 
 const onSelectItem = (item, idx) => {
   console.log("Selected Item:", [item, idx]);
+  // The picker is option-value="MITM_ITMNM" against M_ITM_GRP, so `item` is the
+  // display name and saveAPI stores it verbatim in TQUODETA_ITMCD - the backend
+  // resolver accepts the NAME directly. Resolving the code from it here used to
+  // cost a searchAPITBL round-trip that filters with LIKE and takes data[0],
+  // i.e. silently picks one sibling for a shared name ('GENSET 15 KVA' is both
+  // GN-015/GENSET and PL-008/POWERLIGHTING).
+  //
+  // The only consumer of the resolved code is the buy-price pre-fill, whose
+  // table M_ITMBPRICE is keyed by CODE (MITMBPRC_ITMCD). The dialog the "search"
+  // button opens (priceChooser, IS_ITMCD=1 rows) already lists every code
+  // sibling under the name, so it stays the place that disambiguates.
   const getItem = async (val) => {
     return await api_web
       .post("item/searchAPITBL", {
         searchValue: val,
         isITMCD: 1,
       })
-      .then((response) => response.data.data ? response.data.data[0].MITM_ITMCD : null);
+      // data[0] of a LIKE search is ambiguous for a shared name - never take it
+      // silently. Exactly one row means the name identifies one item; anything
+      // else leaves the price lookup to the explicit price dialog.
+      .then((response) => {
+        const rows = response.data.data || [];
+        if (rows.length === 1) return rows[0].MITM_ITMCD;
+        if (rows.length > 1) {
+          console.warn(
+            "Ambiguous item name, price pre-fill skipped - pick the price explicitly:",
+            val
+          );
+        }
+        return null;
+      });
   };
 
   const getPriceList = async () => {

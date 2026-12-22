@@ -17,4 +17,26 @@ class C_SPK extends Model
         'closed_by', 'closed_at',
         'created_by', 'updated_by', 'deleted_at', 'deleted_by'
     ];
+
+    /**
+     * PIC_AS values that mean "driver". Historical rows store DRIVER, the current
+     * Delivery Assignment form (M_GENCODE GEN_DLV_ASGN_FORM) writes SUPIR.
+     */
+    public const DRIVER_VALUES = ['DRIVER', 'SUPIR'];
+
+    /**
+     * PIC_AS values that mean "operator". Historical rows store OPERATOR, the current
+     * form writes OP.
+     */
+    public const OPERATOR_VALUES = ['OPERATOR', 'OP'];
+
+    public static function isDriver($picAs): bool
+    {
+        return in_array($picAs, self::DRIVER_VALUES, true);
+    }
+
+    public static function isOperator($picAs): bool
+    {
+        return in_array($picAs, self::OPERATOR_VALUES, true);
+    }
 }

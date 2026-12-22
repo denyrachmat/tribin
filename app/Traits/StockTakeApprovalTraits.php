@@ -30,6 +30,7 @@ trait StockTakeApprovalTraits
                 $j->on('stg.STK_DOCNO', '=', 'T_RCV_HEAD.TRCV_DOCNO')
                     ->where('stg.STK_STATE', 0);
             })
+            ->where('T_RCV_HEAD.TRCV_DOCNO', 'like', 'STK-%')
             ->select(
                 'T_RCV_HEAD.id',
                 'T_RCV_HEAD.TRCV_DOCNO',
@@ -101,6 +102,10 @@ trait StockTakeApprovalTraits
         $cg = $cg ?: ($this->dedicatedConnection ?? null);
         $branch = $branch ?: (Auth::check() ? Auth::user()->branch : null);
 
+        if (stripos($docno, 'STK-') !== 0) {
+            return [false, "{$docno} bukan dokumen stock take."];
+        }
+
         $head = T_RCV_HEAD::on($cg)
             ->where('TRCV_DOCNO', $docno)
             ->where('TRCV_STK_STATUS', 'PENDING_APPROVAL')
@@ -140,6 +145,10 @@ trait StockTakeApprovalTraits
         $cg = $cg ?: ($this->dedicatedConnection ?? null);
         $branch = $branch ?: (Auth::check() ? Auth::user()->branch : null);
         $by = Auth::check() ? Auth::user()->nick_name : null;
+
+        if (stripos($docno, 'STK-') !== 0) {
+            return [false, "{$docno} bukan dokumen stock take."];
+        }
 
         $result = DB::connection($cg)->transaction(function () use ($cg, $docno, $branch, $by) {
             $head = T_RCV_HEAD::on($cg)

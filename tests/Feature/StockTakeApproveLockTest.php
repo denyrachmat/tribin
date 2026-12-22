@@ -24,7 +24,7 @@ class StockTakeApproveLockTest extends TestCase
     private const BRANCH = '101';
     private const LOC = 'WH1';
     private const ITEM = 'ZZSTKRACE-ITM-1';
-    private const DOC = 'ZZSTKRACE-1';
+    private const DOC = 'STK-ZZSTKRACE-1';
     private const SEEDDOC = 'ZZSTKRACE-SEED';
 
     private function connections(): array

@@ -399,16 +399,19 @@ const printInvoice = async (val) => {
 
 const printInvoiceDoc = async (row, doc) => {
   loading.value = true;
+  const pdfWindow = window.open("about:blank");
   await api_web
     .post("invoices/printInvoice", { ...row, TDLVORD_DLVCD: doc })
     .then((response) => {
       loading.value = false;
-      let pdfWindow = window.open("");
-      pdfWindow.document.write(
-        "<iframe width='100%' height='100%' src='data:application/pdf;base64, " +
-          encodeURI(response.data) +
-          "'></iframe>"
-      );
+      // ponytail: window.open after await loses the click gesture -> popup blocked
+      // -> null.document throws -> blank page. Open first, navigate after.
+      const raw = atob(response.data);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+      if (pdfWindow) pdfWindow.location.href = url;
+      else $q.notify({ type: "negative", message: "Popup diblokir. Izinkan popup lalu cetak ulang." });
     })
     .catch((e) => {
       loading.value = false;
@@ -421,16 +424,19 @@ const printKwitansi = async (row) => {
 
 const printKwitansiDoc = async (val) => {
   loading.value = true;
+  const pdfWindow = window.open("about:blank");
   await api_web
     .get(`invoices/printKwitansi/${btoa(val)}`)
     .then((response) => {
       loading.value = false;
-      let pdfWindow = window.open("");
-      pdfWindow.document.write(
-        "<iframe width='100%' height='100%' src='data:application/pdf;base64, " +
-          encodeURI(response.data) +
-          "'></iframe>"
-      );
+      // ponytail: window.open after await loses the click gesture -> popup blocked
+      // -> null.document throws -> blank page. Open first, navigate after.
+      const raw = atob(response.data);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+      if (pdfWindow) pdfWindow.location.href = url;
+      else $q.notify({ type: "negative", message: "Popup diblokir. Izinkan popup lalu cetak ulang." });
     })
     .catch((e) => {
       loading.value = false;
@@ -439,16 +445,19 @@ const printKwitansiDoc = async (val) => {
 
 const printSJ = async (doc) => {
   loading.value = true;
+  const pdfWindow = window.open("about:blank");
   await api_web
     .get(`invoices/printSJ/${btoa(doc)}`)
     .then((response) => {
       loading.value = false;
-      let pdfWindow = window.open("");
-      pdfWindow.document.write(
-        "<iframe width='100%' height='100%' src='data:application/pdf;base64, " +
-          encodeURI(response.data) +
-          "'></iframe>"
-      );
+      // ponytail: window.open after await loses the click gesture -> popup blocked
+      // -> null.document throws -> blank page. Open first, navigate after.
+      const raw = atob(response.data);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+      if (pdfWindow) pdfWindow.location.href = url;
+      else $q.notify({ type: "negative", message: "Popup diblokir. Izinkan popup lalu cetak ulang." });
     })
     .catch((e) => {
       loading.value = false;

@@ -32,20 +32,45 @@ class ReceiveController extends Controller
     protected $dedicatedConnection;
 
     /**
-     * Document forms that must never be a barcode source.
+     * Adjustment forms. They ARE a legal barcode source: pre-system stock enters
+     * the ledger through ADJ, so it has to be labelable.
      *
-     * ADJ-INC / ADJ-OUT are stock adjustment documents, not receipts: the stock
-     * behind them was already counted in or out by whoever made the adjustment,
-     * so a label printed off an ADJ pool re-labels a quantity that never arrived
-     * through receiving. Measured on production after t_3437afbb stripped the
-     * duplicate barcodes: the "Tersedia" pool held 6.570,43 of ADJ-INC and every
-     * one of those rows was a cleaned-up duplicate.
-     *
-     * Shared by the picker (unbarcodedSourcePools) and the submit path
-     * (lockUnbarcodedStock) so a direct POST naming an ADJ docno is rejected,
-     * not merely hidden from the list.
+     * The one thing that disqualifies an ADJ row is a barcoded twin at the same
+     * docno+item+location - t_3437afbb nulled id_reff on 732 such duplicates, and
+     * labelling them again would repeat the double-count of t_1b8292a2. See
+     * excludeAdjWithBarcodedTwin().
      */
-    private const NON_RECEIVING_FORMS = ['ADJ-INC', 'ADJ-OUT'];
+    private const ADJUSTMENT_FORMS = ['ADJ-INC', 'ADJ-OUT'];
+
+    /**
+     * Drop ADJ rows that already have a barcoded ADJ twin at the same
+     * docno+item+location+branch.
+     *
+     * Only ADJ candidates are tested: for any other form a barcoded sibling at
+     * the same key is the normal outcome of partial labelling (INC-SHP split into
+     * a BC-DIRECT row plus a NULL remainder) and must never be dropped here.
+     * ADJ-OUT needs no separate exclusion - its qty is negative, so the
+     * `CITRN_ITMQT > 0` filter in both callers already removes it.
+     *
+     * Shared by the picker and the submit path - one rule, one place - so a
+     * direct POST naming a shadowed ADJ docno is rejected, not merely hidden.
+     */
+    private static function excludeAdjWithBarcodedTwin($query): void
+    {
+        $query->where(function ($w) {
+            $w->whereNotIn('C_ITRN.CITRN_FORM', self::ADJUSTMENT_FORMS)
+                ->orWhereNotExists(function ($sub) {
+                    $sub->select(DB::raw(1))
+                        ->from('C_ITRN as adj_twin')
+                        ->whereColumn('adj_twin.CITRN_DOCNO', 'C_ITRN.CITRN_DOCNO')
+                        ->whereColumn('adj_twin.CITRN_ITMCD', 'C_ITRN.CITRN_ITMCD')
+                        ->whereColumn('adj_twin.CITRN_LOCCD', 'C_ITRN.CITRN_LOCCD')
+                        ->whereColumn('adj_twin.CITRN_BRANCH', 'C_ITRN.CITRN_BRANCH')
+                        ->whereNotNull('adj_twin.id_reff')
+                        ->whereIn('adj_twin.CITRN_FORM', self::ADJUSTMENT_FORMS);
+                });
+        });
+    }
 
     public function __construct()
     {
@@ -1132,21 +1157,21 @@ class ReceiveController extends Controller
      */
     private function lockUnbarcodedStock(string $item, string $docNo, string $form, string $loc, string $branch)
     {
-        return C_ITRN::on($this->dedicatedConnection)
+        $query = C_ITRN::on($this->dedicatedConnection)
             ->where('CITRN_ITMCD', $item)
             ->where('CITRN_DOCNO', $docNo)
             ->where('CITRN_FORM', $form)
             ->where('CITRN_LOCCD', $loc)
             ->where('CITRN_BRANCH', $branch)
-            // Adjustment documents are not receipts - see NON_RECEIVING_FORMS.
-            // Without this the submit path would happily label ADJ stock the
-            // picker no longer offers.
-            ->whereNotIn('CITRN_FORM', self::NON_RECEIVING_FORMS)
             ->whereNull('id_reff')
             ->where('CITRN_ITMQT', '>', 0)
             ->orderBy('id')
-            ->lockForUpdate()
-            ->get();
+            ->lockForUpdate();
+
+        // Same source rule as the picker (see excludeAdjWithBarcodedTwin).
+        self::excludeAdjWithBarcodedTwin($query);
+
+        return $query->get();
     }
 
     /**
@@ -1202,8 +1227,8 @@ class ReceiveController extends Controller
      *
      * The predicate is deliberately the same conditions as lockUnbarcodedStock()
      * - same branch, same location, same id_reff IS NULL, same qty > 0, same
-     * NON_RECEIVING_FORMS exclusion - so anything shown here is a valid submit
-     * candidate. A pool
+     * excludeAdjWithBarcodedTwin() rule - so anything shown here is a valid
+     * submit candidate. A pool
      * is the full ownership key (docno, form, item, location, branch); the item
      * is not summed across documents because one document's stock may not be
      * labelled by another document's request.
@@ -1227,9 +1252,6 @@ class ReceiveController extends Controller
             })
             ->where('C_ITRN.CITRN_BRANCH', $branch)
             ->where('C_ITRN.CITRN_LOCCD', $loc)
-            // ADJ-INC / ADJ-OUT are adjustments, not receipts: they are not a
-            // legal barcode source (see NON_RECEIVING_FORMS).
-            ->whereNotIn('C_ITRN.CITRN_FORM', self::NON_RECEIVING_FORMS)
             ->whereNull('C_ITRN.id_reff')
             ->where('C_ITRN.CITRN_ITMQT', '>', 0)
             ->when($term !== '', function ($w) use ($term) {
@@ -1260,6 +1282,10 @@ class ReceiveController extends Controller
             )
             ->orderBy('entry_date')
             ->orderBy('source_docno');
+
+        // ADJ rows shadowed by a barcoded twin are not a legal source; the
+        // submit path applies the same rule (lockUnbarcodedStock).
+        self::excludeAdjWithBarcodedTwin($query);
 
         return $query->paginate($size, ['*'], 'page', $page);
     }

@@ -329,9 +329,15 @@ class ReceiveOrderController extends Controller
                 $baseSo = preg_replace('/(-\d{3})+$/', '', $request->TSLO_SLOCD);
 
                 // A renewal may only be issued once every delivery order of the
-                // base SO family is confirmed (has an OUT-SHP / OUT-TRF-SO-CONF
-                // ledger). Otherwise stock still in flight for the old SO gets
-                // re-billed by the new one.
+                // base SO family is confirmed. Otherwise stock still in flight
+                // for the old SO gets re-billed by the new one.
+                // Two ways a DO counts as confirmed: it has an OUT-SHP /
+                // OUT-TRF-SO-CONF ledger, or every active line has ITMCD_ACT
+                // filled -- the rule the Outgoing Confirmation menu uses. A
+                // renewal child confirmed through the carriedQty path
+                // (DeliveryController::confirmOutgoing, moveQty <= 0) writes no
+                // ledger, so the ledger check alone left those DOs "unconfirmed"
+                // forever. (t_726e0425)
                 $unconfirmedDo = DB::connection($this->dedicatedConnection)
                     ->table('T_DLVORDDETA as d')
                     ->join('T_DLVORDHEAD as h', 'h.TDLVORD_DLVCD', '=', 'd.TDLVORDDETA_DLVCD')
@@ -349,6 +355,9 @@ class ReceiveOrderController extends Controller
                             ->whereNull('c.deleted_at')
                             ->whereColumn('c.CITRN_DOCNO', 'h.TDLVORD_DLVCD');
                     })
+                    // Still open line: no actual item yet. A DO whose lines all
+                    // carry ITMCD_ACT drops out of the result set entirely.
+                    ->whereNull(DB::raw("NULLIF(d.TDLVORDDETA_ITMCD_ACT, '')"))
                     ->distinct()->pluck('h.TDLVORD_DLVCD')->all();
                 if (!empty($unconfirmedDo)) {
                     $msg = 'SO ' . $baseSo . ' masih punya DO belum dikonfirmasi: '

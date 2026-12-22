@@ -135,6 +135,60 @@ class RecreateSoBlockedByOpenDoTest extends TestCase
         ]);
     }
 
+    /**
+     * t_726e0425 -- a renewal child confirmed through the carriedQty path
+     * (DeliveryController::confirmOutgoing, moveQty <= 0) fills ITMCD_ACT but
+     * writes no C_ITRN ledger. The guard must accept it: the Outgoing
+     * Confirmation menu shows only lines with an empty ITMCD_ACT, so such a DO
+     * can never be confirmed again.
+     */
+    public function test_recreate_passes_when_every_line_has_an_actual_item(): void
+    {
+        DB::connection(self::CG)->table('T_DLVORDDETA')
+            ->where('TDLVORDDETA_DLVCD', self::DO)
+            ->update(['TDLVORDDETA_ITMCD_ACT' => 'SIM ITEM ACT']);
+
+        $r = $this->postJson('receive-order/saveAPI', $this->payload());
+
+        $this->assertStringNotContainsString('belum dikonfirmasi', $r->getContent(),
+            'ITMCD_ACT terisi tanpa ledger harus lolos guard: ' . $r->getContent());
+        $this->assertSame(200, $r->getStatusCode(), $r->getContent());
+        $this->assertSame(1, DB::connection(self::CG)->table('T_SLOHEAD')
+            ->where('TSLO_SLOCD', 'like', self::BASE_SO . '-%')->count(),
+            'A complete-ITMCD_ACT family must let the renewal SO through.');
+    }
+
+    /**
+     * t_726e0425 -- the guard must still block while one active line has an
+     * empty ITMCD_ACT, with the same message as before.
+     */
+    public function test_recreate_still_blocks_on_a_line_without_actual_item(): void
+    {
+        DB::connection(self::CG)->table('T_DLVORDDETA')
+            ->where('TDLVORDDETA_DLVCD', self::DO)
+            ->update(['TDLVORDDETA_ITMCD_ACT' => '']);
+        // second, already-confirmed line: one open line must be enough to block
+        DB::connection(self::CG)->table('T_DLVORDDETA')->insert([
+            'created_at' => now(),
+            'updated_at' => now(),
+            'created_by' => 'SIM',
+            'TDLVORDDETA_DLVCD' => self::DO,
+            'TDLVORDDETA_BRANCH' => self::BRANCH,
+            'TDLVORDDETA_ITMCD' => 'SIM ITEM',
+            'TDLVORDDETA_ITMQT' => 1,
+            'TDLVORDDETA_PRC' => 1000,
+            'TDLVORDDETA_SLOCD' => self::BASE_SO,
+            'TDLVORDDETA_ITMCD_ACT' => 'SIM ITEM ACT',
+        ]);
+
+        $r = $this->postJson('receive-order/saveAPI', $this->payload());
+
+        $this->assertSame(422, $r->getStatusCode(), $r->getContent());
+        $this->assertStringContainsString(
+            'masih punya DO belum dikonfirmasi: ' . self::DO,
+            (string) (json_decode($r->getContent())->message ?? ''));
+    }
+
     private function mkDo(): void
     {
         $db = DB::connection(self::CG);

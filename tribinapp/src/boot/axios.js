@@ -1,6 +1,7 @@
 import { boot } from 'quasar/wrappers'
 import axios from 'axios'
 import { Notify } from 'quasar'
+import { messagesFrom422 } from 'boot/apiErrorMessages'
 
 // const $q = useQuasar()
 
@@ -125,14 +126,16 @@ api_web.interceptors.response.use(function (response) {
       errorss = e.response.data;
       console.log(errorss);
       if (errorss) {
-        Object.keys(errorss.errors).map((val) => {
-          errorss.errors[val].map((val_det) => {
-            Notify.create({
-              color: "negative",
-              message: val_det,
-            });
+        const msgs422 = messagesFrom422(errorss);
+        for (const msg of msgs422) {
+          Notify.create({
+            color: "negative",
+            message: msg,
           });
-        });
+        }
+        if (msgs422.length === 0) {
+          Notify.create({ color: "negative", message: "Undefined error!!" });
+        }
       } else {
         if (blob) {
           var decodedString = String.fromCharCode.apply(

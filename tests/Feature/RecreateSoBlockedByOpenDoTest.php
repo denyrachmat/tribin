@@ -46,7 +46,7 @@ class RecreateSoBlockedByOpenDoTest extends TestCase
         $r = $this->postJson('receive-order/saveAPI', $this->payload());
 
         $this->assertSame(422, $r->getStatusCode(), $r->getContent());
-        $this->assertStringContainsString(self::DO, (string) (json_decode($r->getContent())->message->TSLO_SLOCD[0] ?? ''),
+        $this->assertStringContainsString(self::DO, (string) (json_decode($r->getContent())->message ?? ''),
             'The 422 message must name the DO that is not confirmed yet.');
 
         $db = DB::connection(self::CG);

@@ -204,7 +204,8 @@ class ReceiveDirectBarcodeReuseTest extends TestCase
         $this->seedRegistry($bc, 'ZZREUSE-OLD-3', $srcItem, 2);
         $this->seedRow('ZZREUSE-OLD-3', 'OUT', $srcItem, -2, $bc);
 
-        $this->assertNotContains($bc, $this->offeredBarcodes($srcItem), 'Zero-stock barcode offered');
+        // Zero WH1 stock still shows in the picker, with qty 0.
+        $this->assertContains($bc, $this->offeredBarcodes($srcItem), 'Zero-stock barcode hidden');
 
         $this->asUser();
         $res = $this->post('receive/saveDirectBarcode', [
@@ -324,7 +325,7 @@ class ReceiveDirectBarcodeReuseTest extends TestCase
     }
 
     /** WH1-only: stock outside WH1 is never offered, and refused on submit. */
-    public function test_barcode_with_stock_only_outside_wh1_is_not_offered_or_accepted(): void
+    public function test_barcode_with_stock_only_outside_wh1_is_listed_with_zero_qty_and_refused(): void
     {
         $srcItem = 'ZZREUSE-ITM-8';
         $bc = 'ZZREUSE-BC-8';
@@ -332,7 +333,8 @@ class ReceiveDirectBarcodeReuseTest extends TestCase
         $this->seedRowAt('WH-SRV', 'ZZREUSE-OLD-8', 'BC-DIRECT', $srcItem, 6, $bc);
         $this->seedRegistry($bc, 'ZZREUSE-OLD-8', $srcItem, 6);
 
-        $this->assertNotContains($bc, $this->offeredBarcodes($srcItem), 'Non-WH1 stock offered');
+        // Listed (the label exists for this item), but qty counts WH1 only -> 0.
+        $this->assertContains($bc, $this->offeredBarcodes($srcItem), 'Non-WH1 barcode hidden');
 
         $this->asUser();
         $res = $this->post('receive/saveDirectBarcode', [

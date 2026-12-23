@@ -1453,7 +1453,10 @@ class ReceiveController extends Controller
      * saveDirectBarcode enforces under lock on submit.
      *
      * READ-ONLY hint list, like unbarcodedSourcePools: the submit re-checks.
-     * Branch-scoped to WH1, the only location this dialog labels.
+     * Branch-scoped, ONE row per barcode, qty = that barcode's WH1 stock (the
+     * only location this dialog labels; stock elsewhere counts as 0). Barcodes
+     * whose WH1 stock is 0 are still listed - the operator may want to see the
+     * label exists; saveDirectBarcode refuses them with 406.
      */
     function reusableBarcodes(Request $request)
     {
@@ -1476,13 +1479,11 @@ class ReceiveController extends Controller
                     ->whereColumn('TRCVBC_BCCD', 'C_ITRN.id_reff');
             })
             // Destination is always WH1 (saveDirectBarcode pins $loc='WH1'):
-            // offering stock from WH-SRV / WH-SRV-DONE would name a label
-            // this dialog cannot use.
-            ->where('CITRN_LOCCD', 'WH1')
+            // qty is the WH1 share only; no HAVING, so zero-stock barcodes of
+            // this item still show up (with qty 0) instead of vanishing.
             ->groupBy('id_reff')
-            ->havingRaw('SUM(CITRN_ITMQT) > 0')
             ->orderBy('id_reff')
-            ->select('id_reff', DB::raw('SUM(CITRN_ITMQT) as qty'))
+            ->select('id_reff', DB::raw("SUM(CASE WHEN CITRN_LOCCD = 'WH1' THEN CITRN_ITMQT ELSE 0 END) as qty"))
             ->get();
 
         return [

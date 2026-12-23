@@ -190,7 +190,10 @@ const stateSubmit = computed(() => {
 
 const reusableOptions = computed(() =>
   reusable.value.map((r) => ({
-    label: `${r.barcode} — stok ${r.qty} @ ${r.loc}`,
+    label:
+      Number(r.qty) > 0
+        ? `${r.barcode} — stok ${r.qty} @ ${r.loc}`
+        : `${r.barcode} — stok 0 @ ${r.loc} (tidak bisa dipakai)`,
     value: r.barcode,
   }))
 );
@@ -198,9 +201,9 @@ const reusableOptions = computed(() =>
 const reusableHint = computed(() => {
   if (loadingReusable.value) return "Memuat barcode lama…";
   if (reusable.value.length === 0) {
-    return "Tidak ada barcode lama item ini yang masih berstok";
+    return "Item ini belum punya barcode lama";
   }
-  return "Hanya barcode item ini yang masih berstok";
+  return "Barcode lama item ini (stok 0 tidak bisa dipakai)";
 });
 
 onMounted(async () => {

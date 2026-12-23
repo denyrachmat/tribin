@@ -187,6 +187,17 @@
                 @click="onClickDeleteLine(idx)"
               />
             </q-item-section>
+
+            <q-item-section side v-if="props.mode === 'view' && canDeleteItem(items)">
+              <q-btn
+                icon="delete"
+                flat
+                color="red"
+                @click="onClickDeleteItem(idx, items)"
+              >
+                <q-tooltip>Delete item and cancel its part request</q-tooltip>
+              </q-btn>
+            </q-item-section>
           </q-item>
 
           <q-item class="q-my-sm" clickable v-ripple v-if="mode === 'view'">
@@ -327,6 +338,39 @@ const onSubmitData = () => {
       onDialogOK(listItemsSel.value);
     });
   }
+};
+
+const partReqRows = ref(props.dataItem.partReq ?? []);
+
+// Only an item that still has a pending part request can be deleted from the eye
+// dialog, and only while the line is Waiting Fix (status 2). The server re-checks
+// both, plus "stock has not moved" and "request not approved yet".
+const canDeleteItem = (items) =>
+  Number(props.dataItem?.TSRVD_FLGSTS) === 2 &&
+  partReqRows.value.some((row) => row.TLOCREQ_ITMCD === items.TSRVF_ITMCD);
+
+const onClickDeleteItem = (idx, items) => {
+  $q.dialog({
+    title: "Confirmation",
+    message: `Delete item ${items.TSRVF_ITMCD} and cancel its part request ?`,
+    cancel: true,
+    persistent: true,
+  }).onOk(async () => {
+    loading.value = true;
+    await api_web
+      .delete(`servicesOPRs/deleteFixItem/${btoa(items.id)}`)
+      .then(() => {
+        listItemsSel.value.splice(idx, 1);
+        partReqRows.value = partReqRows.value.filter(
+          (row) => row.TLOCREQ_ITMCD !== items.TSRVF_ITMCD
+        );
+      })
+      // rejections are already notified by the api_web interceptor; keep the row
+      .catch(() => {})
+      .finally(() => {
+        loading.value = false;
+      });
+  });
 };
 
 const onClickDeleteLine = (idx) => {
@@ -528,6 +572,19 @@ const onScanBarcode = async (value) => {
         });
         ScannedBC.value = "";
         barcodeScanRef.value?.focus();
+      }
+    })
+    .catch((error) => {
+      // 406 = barcode total stock <= 0 (findStockByBarcode guard). The axios
+      // interceptor already showed the reason; the row is never added.
+      loading.value = false;
+      ScannedBC.value = "";
+      barcodeScanRef.value?.focus();
+      if (error?.response?.status !== 406) {
+        $q.notify({
+          color: "negative",
+          message: `Error scanning barcode: ${error.message}`,
+        });
       }
     });
 };

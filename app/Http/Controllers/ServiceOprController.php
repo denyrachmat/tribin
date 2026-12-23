@@ -204,16 +204,26 @@ class ServiceOprController extends Controller
         $svcIncLeg = $this->whFor('EVENT_LIST_SERVICE', self::FLAG_INC, $this->dedicatedConnection, Auth::user()->branch);
         $svcIncLoc = $svcIncLeg['MGECD_VALUE'] ?? 'WH-SRV';
 
-        // Only allowed while there is no stock on the service location for this item
+        // Only allowed while no stock has moved for this docno+item
         // (i.e. the part request has not been fulfilled / transferred yet).
-        $stockOnLoc = (float) C_ITRN::on($this->dedicatedConnection)
+        $stockMoved = C_ITRN::on($this->dedicatedConnection)
             ->where('CITRN_ITMCD', $fix->TSRVF_ITMCD)
-            ->where('CITRN_LOCCD', $svcIncLoc)
             ->where('CITRN_DOCNO', $docLine)
-            ->sum('CITRN_ITMQT');
+            ->exists();
 
-        if ($stockOnLoc > 0) {
-            return response()->json(['error' => ['Stock is already on the service location for this item, delete not allowed !!']], 406);
+        if ($stockMoved) {
+            return response()->json(['error' => ['Stock has already been transferred for this item, delete not allowed !!']], 406);
+        }
+
+        // A request the warehouse already approved must not be cancelled silently.
+        $approvedReq = T_LOC_REQ::on($this->dedicatedConnection)
+            ->where('TLOCREQ_DOCNO', $docLine)
+            ->where('TLOCREQ_ITMCD', $fix->TSRVF_ITMCD)
+            ->whereNotNull('TLOCREQ_APPRVDT')
+            ->exists();
+
+        if ($approvedReq) {
+            return response()->json(['error' => ['Part request has been approved by warehouse, cancel it there first, delete not allowed !!']], 406);
         }
 
         // Cancel the part request (transfer request) for this item, if any.

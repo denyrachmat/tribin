@@ -39,17 +39,48 @@
           </div>
         </q-card>
 
-        <!-- Destination preview only. The barcode string is rendered
-             server-side from GEN_REF_BCGENCODE; allocation happens in
-             saveDirectBarcode. This value is never sent as source_docno. -->
+        <!-- Destination preview. Two operator choices: generate a NEW barcode
+             (server allocates, shown as a preview from checkLastBarcode) or
+             reuse an EXISTING barcode of this same item. The reused string is
+             re-checked server-side under lock; the stock shown here is only a
+             hint. Never sent as source_docno. -->
         <q-card flat bordered class="q-pa-sm q-mb-md bg-grey-2">
-          <div class="text-caption text-grey-8">Barcode Baru (tujuan)</div>
-          <div class="text-body2 text-weight-medium">
-            <span v-if="nextBarcode">{{ nextBarcode }}</span>
-            <span v-else class="text-grey-6">
-              {{ loadingBarcode ? "Memuat…" : "—" }}
-            </span>
-          </div>
+          <q-option-group
+            v-model="mode"
+            :options="modeOptions"
+            inline
+            color="primary"
+            class="q-mb-sm"
+          />
+
+          <template v-if="mode === 'new'">
+            <div class="text-caption text-grey-8">Barcode Baru (tujuan)</div>
+            <div class="text-body2 text-weight-medium">
+              <span v-if="nextBarcode">{{ nextBarcode }}</span>
+              <span v-else class="text-grey-6">
+                {{ loadingBarcode ? "Memuat…" : "—" }}
+              </span>
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="text-caption text-grey-8">Barcode Lama (tujuan)</div>
+            <q-select
+              v-model="chosenBarcode"
+              :options="reusableOptions"
+              :loading="loadingReusable"
+              :error="reuseError !== ''"
+              :error-message="reuseError"
+              emit-value
+              map-options
+              dense
+              outlined
+              label="Pilih barcode lama"
+              :hint="reusableHint"
+              class="q-mt-xs"
+              @update:model-value="reuseError = ''"
+            />
+          </template>
         </q-card>
 
         <div class="row">
@@ -106,6 +137,18 @@ const { dialogRef, onDialogHide, onDialogOK, onDialogCancel } =
 
 const $q = useQuasar();
 
+// 'new' = current behaviour (server allocates a new barcode); 'existing' = reuse
+// a barcode of this same item that still carries stock.
+const mode = ref("new");
+const modeOptions = [
+  { label: "Barcode Baru", value: "new" },
+  { label: "Barcode Lama (item sama)", value: "existing" },
+];
+const reusable = ref([]);
+const loadingReusable = ref(false);
+const chosenBarcode = ref(null);
+const reuseError = ref("");
+
 // Starts empty (D6): a prefilled maximum invites silent over-request and
 // hides the operator's own choice.
 const quantity = ref(null);
@@ -137,11 +180,47 @@ const quantityValid = computed(() => {
   );
 });
 
-const stateSubmit = computed(() => !quantityValid.value || loading.value);
+const stateSubmit = computed(() => {
+  if (loading.value) return true;
+  if (mode.value === "existing") {
+    return !chosenBarcode.value || !quantityValid.value;
+  }
+  return !quantityValid.value;
+});
+
+const reusableOptions = computed(() =>
+  reusable.value.map((r) => ({
+    label: `${r.barcode} — stok ${r.qty} @ ${r.loc}`,
+    value: r.barcode,
+  }))
+);
+
+const reusableHint = computed(() => {
+  if (loadingReusable.value) return "Memuat barcode lama…";
+  if (reusable.value.length === 0) {
+    return "Tidak ada barcode lama item ini yang masih berstok";
+  }
+  return "Hanya barcode item ini yang masih berstok";
+});
 
 onMounted(async () => {
   await getNextBarcode();
+  await getReusableBarcodes();
 });
+
+const getReusableBarcodes = async () => {
+  loadingReusable.value = true;
+  try {
+    const response = await api_web.get(
+      `receive/reusableBarcodes?item_code=${encodeURIComponent(props.item_code)}`
+    );
+    reusable.value = Array.isArray(response.data?.data) ? response.data.data : [];
+  } catch {
+    reusable.value = [];
+  } finally {
+    loadingReusable.value = false;
+  }
+};
 
 const getNextBarcode = async () => {
   loadingBarcode.value = true;
@@ -166,7 +245,7 @@ const onQuantityChange = (val) => {
 };
 
 const onSubmitData = () => {
-  if (!quantityValid.value) return;
+  if (stateSubmit.value) return;
 
   $q.dialog({
     title: "Confirmation",
@@ -181,19 +260,35 @@ const onSubmitData = () => {
 const saveBarcode = async () => {
   loading.value = true;
   try {
-    const response = await api_web.post("receive/saveDirectBarcode", {
+    const payload = {
       source_docno: props.source_docno,
       source_form: props.source_form,
       item_code: props.item_code,
       quantity: Number(quantity.value),
-    });
+    };
+    // Sent ONLY when reusing: an empty/absent value keeps the server's
+    // generate-new path untouched.
+    if (mode.value === "existing") {
+      payload.barcode = chosenBarcode.value;
+    }
+    const response = await api_web.post("receive/saveDirectBarcode", payload);
     onDialogOK({ barcode: response.data.TRCVBC_BCCD });
   } catch (e) {
-    // 406 means the locked pool changed under us (someone labelled it first).
-    // There is no reservation to release and no safe auto-retry: surface it,
-    // close this dialog, and let the caller reopen the picker.
+    // 406 covers a stale locked pool and a rejected reuse label. Neither has a
+    // reservation to release nor a safe auto-retry: surface it, close the
+    // dialog, and let the caller reopen the picker.
     const status = e?.response?.status ?? e?.status;
     if (status === 406) {
+      // The server answers reuse rejections under a `barcode` key; a stale
+      // pool answers under `item_code`. Only the former is about the label.
+      const rejectedLabel = e?.response?.data && "barcode" in e.response.data;
+      if (mode.value === "existing" && rejectedLabel) {
+        // Keep the dialog's own pick list honest: the chosen label no longer
+        // qualifies for this item.
+        await getReusableBarcodes();
+        reuseError.value = "Barcode lama tidak valid lagi untuk item ini";
+        return;
+      }
       $q.notify({
         type: "negative",
         message: `Stok sumber ${props.source_form} ${props.source_docno} untuk ${props.item_code} sudah berubah. Silakan pilih sumber stok lagi.`,

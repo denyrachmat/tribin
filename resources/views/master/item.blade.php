@@ -235,8 +235,8 @@
                             itemName.value = arrayItem['MITM_ITMNM']
                             unitMeasurement.value = arrayItem['MITM_STKUOM']
                             itemBrand.value = arrayItem['MITM_BRAND']
-                            itemModel.value = arrayItem['MITM_MODEL']
-                            itemSpec.value = arrayItem['MITM_SPEC']
+                            itemModel.value = arrayItem['MITM_MODEL'] ?? ''
+                            itemSpec.value = arrayItem['MITM_SPEC'] ?? ''
                             itemCategory.value = arrayItem['MITM_ITMCAT']
                             itemCOA.value = arrayItem['MITM_COACD']
                             switch (arrayItem['MITM_ITMTYPE']) {
@@ -261,9 +261,9 @@
                         newcell = newrow.insertCell(4)
                         newcell.innerHTML = arrayItem['MITM_BRAND']
                         newcell = newrow.insertCell(5)
-                        newcell.innerHTML = arrayItem['MITM_MODEL']
+                        newcell.innerHTML = arrayItem['MITM_MODEL'] ?? ''
                         newcell = newrow.insertCell(6)
-                        newcell.innerHTML = arrayItem['MITM_SPEC']
+                        newcell.innerHTML = arrayItem['MITM_SPEC'] ?? ''
                         newcell = newrow.insertCell(7)
                         newcell.innerHTML = arrayItem['MITM_ITMCAT']
                     })

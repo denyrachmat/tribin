@@ -193,7 +193,7 @@
                 <tr>
                     <td>Date</td>
                     <td>:</td>
-                    <td>{{date('d-M-Y', strtotime($TDLVORD_ISSUDT))}}</td>
+                    <td>{{\App\Support\Formatter::date($TDLVORD_ISSUDT ?? null, 'd-M-Y')}}</td>
                 </tr>
                 <tr>
                     <td>Telp. / Fax</td>
@@ -250,15 +250,21 @@
                                     <td class="tg-0lax">{{$value['MITM_ITMNM']}} <br> {{$value['MITM_MODEL']}}</td>
                                     <td class="tg-0lax">{{$value['dataSLO']['MUSAGE_ALIAS']}} -
                                         {{$value['dataSLO']['MUSAGE_DESCRIPTION']}}</td>
-                                    <td class="tg-0lax">{{date('d M Y', strtotime($value['dataSLO']['TSLODETA_PERIOD_FR']))}} -
-                                        {{date('d M Y', strtotime($value['dataSLO']['TSLODETA_PERIOD_TO']))}} </td>
+                                    <td class="tg-0lax">{{\App\Support\Formatter::date($value['dataSLO']['TSLODETA_PERIOD_FR'] ?? null)}} -
+                                        {{\App\Support\Formatter::date($value['dataSLO']['TSLODETA_PERIOD_TO'] ?? null)}} </td>
                                     <td class="tg-0lax">{{$value['TDLVORDDETA_ITMQT']}}</td>
                                     <td class="tg-0lax">Rp {{number_format($value['totPRCSLO'], 0, ".", ",") }}</td>
                                     <td class="tg-0lax">Rp {{number_format($value['TDLVORDDETA_ITMQT'] * $value['totPRCSLO'], 0, ".", ",") }}</td>
                                 </tr>
                             @else
                                 <tr>
-                                    <td class="tg-0lax" colspan=6>Data Not Found</td>
+                                    <td class="tg-0lax">{{ $value['MITM_BRAND'] ?? '' }}</td>
+                                    <td class="tg-0lax">{{ $value['MITM_ITMNMREAL'] ?? '' }} <br> {{ $value['MITM_MODEL'] ?? '' }}</td>
+                                    <td class="tg-0lax">-</td>
+                                    <td class="tg-0lax">-</td>
+                                    <td class="tg-0lax">{{ $value['TDLVORDDETA_ITMQT'] }}</td>
+                                    <td class="tg-0lax">Rp {{number_format($value['TDLVORDDETA_PRC'], 0, ".", ",") }}</td>
+                                    <td class="tg-0lax">Rp {{number_format($value['totPRCSLO'], 0, ".", ",") }}</td>
                                 </tr>
                             @endif
                         @endforeach
@@ -271,10 +277,22 @@
         <div class="col5" style="text-align:right">
             <table style="padding-left: 20%">
                 <tr>
-                    <td><b>Total</b></td>
+                    <td><b>{{ $totalDisc > 0 ? 'Total Bruto' : 'Total' }}</b></td>
                     <td><b>:</b></td>
                     <td><b>Rp {{number_format($total, 0, ".", ",")}}</b></td>
                 </tr>
+                @if(($totalDisc ?? 0) > 0)
+                <tr>
+                    <td><b>Diskon</b></td>
+                    <td><b>:</b></td>
+                    <td><b>- Rp {{number_format($totalDisc, 0, ".", ",")}}</b></td>
+                </tr>
+                <tr>
+                    <td><b>Total</b></td>
+                    <td><b>:</b></td>
+                    <td><b>Rp {{number_format($totalNet, 0, ".", ",")}}</b></td>
+                </tr>
+                @endif
                 @foreach($taxes as $key => $valueTax)
                 @php
                 $taxSum = is_array($valueTax['TTAXM_TAXAMT']) ? array_sum($valueTax['TTAXM_TAXAMT']) : 0;
@@ -316,26 +334,15 @@
                     </tr>
                 </thead>
                 <tbody>
-                    @if(count($payment) === 0)
+                    {{-- Hanya rekening yang benar-benar dipilih untuk DO ini.
+                         Tanpa pilihan: kosong, jangan mengarang nomor rekening. --}}
+                    @foreach((array) $payment as $key => $valuePayment)
                         <tr>
-                            <td class="tg-0lax"><b>MANDIRI</b></td>
-                            <td class="tg-0lax"><b>PT. JAT POWERINDO</b></td>
-                            <td class="tg-0lax"><b>113-0008-5858-99</b></td>
+                            <td class="tg-0lax">{{$valuePayment['bank_name'] ?? ''}}</td>
+                            <td class="tg-0lax">{{$valuePayment['bank_account_name'] ?? ''}}</td>
+                            <td class="tg-0lax">{{$valuePayment['bank_account_number'] ?? ''}}</td>
                         </tr>
-                        <tr>
-                            <td class="tg-0lax"><b>MAYBANK INDONESIA</b></td>
-                            <td class="tg-0lax"><b>PT. JAT POWERINDO</b></td>
-                            <td class="tg-0lax"><b>2760-8888-58</b></td>
-                        </tr>
-                    @else
-                        @foreach($payment as $key => $valuePayment)
-                            <tr>
-                                <td class="tg-0lax">{{$valuePayment['bank_name']}}</td>
-                                <td class="tg-0lax">{{$valuePayment['bank_account_name']}}</td>
-                                <td class="tg-0lax">{{$valuePayment['bank_account_number']}}</td>
-                            </tr>
-                        @endforeach
-                    @endif
+                    @endforeach
                 </tbody>
             </table>
         </div>

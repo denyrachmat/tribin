@@ -90,6 +90,15 @@
                         </div>
 
                         <div class="row">
+                            <div class="col-md-6 mb-1">
+                                <div class="form-check form-switch">
+                                    <input class="form-check-input" type="checkbox" id="companyFlgPpn" onchange="togglePpn(this)">
+                                    <label class="form-check-label" for="companyFlgPpn">PPN (root only)</label>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="row">
                             <div class="col mb-1">
                                 <div class="btn-group btn-group-sm">
                                     <button type="button" class="btn btn-outline-primary" id="btnNew" onclick="btnNewOnclick(this)"><i class="fas fa-file"></i></button>
@@ -287,6 +296,7 @@
         tribinClearTextBox()
         initRegisteredTable()
         companyId.value = ""
+        companyFlgPpn.checked = false
     }
 
     function btnSaveOnclick(pthis) {
@@ -393,8 +403,40 @@
             companyFax.value = row["fax"];
             companyAliasCode.value = row["alias_code"];
             companyAliasGroupCode.value = row["alias_group_code"];
+            companyFlgPpn.checked = row["flg_ppn"] == 1;
         }
     });
+
+    // Root-only PPN switch: its own endpoint, so the field never rides on the
+    // ordinary company save/update payload.
+    function togglePpn(el) {
+        if (companyId.value === "") {
+            el.checked = false
+            alertify.warning('Select a company first')
+            return
+        }
+        const previous = !el.checked
+        el.disabled = true
+        $.ajax({
+            type: "put",
+            url: `company/${btoa(companyId.value)}/tax`,
+            data: {
+                flg_ppn: el.checked ? 1 : 0,
+                _token: '{{ csrf_token() }}',
+            },
+            dataType: "json",
+            success: function(response) {
+                alertify.success(`PPN ${response.flg_ppn == 1 ? 'on' : 'off'}`)
+                el.disabled = false
+                initRegisteredTable()
+            },
+            error: function(xhr) {
+                el.checked = previous
+                el.disabled = false
+                alertify.warning(xhr.status === 403 ? 'Only root may change PPN' : 'Failed to change PPN')
+            }
+        });
+    }
 
     function btnShowUserModal() {
         const myModal = new bootstrap.Modal(document.getElementById('userModal'), {})

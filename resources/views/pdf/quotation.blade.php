@@ -272,12 +272,14 @@
                             @endif
                         <th class="tg-0lax" style="text-align:center">Qty</td>
                         <th class="tg-0lax" style="text-align:center">Harga Sewa</td>
+                        <th class="tg-0lax" style="text-align:center">Diskon</td>
                         <th class="tg-0lax" style="text-align:center">Total</td>
                     </tr>
                 </thead>
                 <tbody>
                     @php
     $totalAll = 0;
+    $totalDisc = 0;
                     @endphp
                     @foreach($listQuoDet as $keyQuoDet => $valueQuoDet)
                     <tr>
@@ -289,26 +291,32 @@
                         @endif
                         <td class="tg-0lax">{{$valueQuoDet['TQUODETA_ITMQT']}}</td>
                         <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($valueQuoDet['TQUODETA_PRC'])}}</td>
-                        <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($valueQuoDet['TQUODETA_PRC'] * $valueQuoDet['TQUODETA_ITMQT'])}}</td>
+                        <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($valueQuoDet['TQUODETA_DISCAMT'] ?? 0)}}</td>
+                        <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format(($valueQuoDet['TQUODETA_PRC'] * $valueQuoDet['TQUODETA_ITMQT']) - ($valueQuoDet['TQUODETA_DISCAMT'] ?? 0))}}</td>
                     </tr>
 
                     @php
         $totalAll += ($valueQuoDet['TQUODETA_PRC'] * $valueQuoDet['TQUODETA_ITMQT']);
+        $totalDisc += ($valueQuoDet['TQUODETA_DISCAMT'] ?? 0);
                     @endphp
                     @endforeach
                     <tr>
-                        <td class="tg-0lax" colspan="{{count($checkIsTruckCount) === 0 ? 6 : 5}}">Total</td>
+                        <td class="tg-0lax" colspan="{{count($checkIsTruckCount) === 0 ? 7 : 6}}">Total</td>
                         <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($totalAll)}}</td>
+                    </tr>
+                    <tr>
+                        <td class="tg-0lax" colspan="{{count($checkIsTruckCount) === 0 ? 7 : 6}}">Diskon</td>
+                        <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($totalDisc)}}</td>
                     </tr>
                     @foreach($taxes as $key => $valueTax)
                     <tr>
-                        <td class="tg-0lax" colspan="{{count($checkIsTruckCount) === 0 ? 6 : 5}}">{{$valueTax['MTAX_DESC']}}</td>
+                        <td class="tg-0lax" colspan="{{count($checkIsTruckCount) === 0 ? 7 : 6}}">{{$valueTax['MTAX_DESC']}}</td>
                         <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($valueTax['TTAXM_TAXAMT'])}}</td>
                     </tr>
                     @endforeach
                     <tr>
-                        <td class="tg-0lax" colspan="{{count($checkIsTruckCount) === 0 ? 6 : 5}}"><b>Total Tagihan</b></td>
-                        <td class="tg-0lax" style="white-space: nowrap;text-align: right"><b>Rp {{number_format($totalAll + $totalTax)}}</b></td>
+                        <td class="tg-0lax" colspan="{{count($checkIsTruckCount) === 0 ? 7 : 6}}"><b>Total Tagihan</b></td>
+                        <td class="tg-0lax" style="white-space: nowrap;text-align: right"><b>Rp {{number_format(($totalAll - $totalDisc) + $totalTax)}}</b></td>
                     </tr>
                 </tbody>
             </table>
@@ -321,12 +329,14 @@
                         <th class="tg-0lax" style="text-align:center">Jumlah</td>
                         <th class="tg-0lax" style="text-align:center">Satuan</td>
                         <th class="tg-0lax" style="text-align:center">Harga</td>
+                        <th class="tg-0lax" style="text-align:center">Diskon</td>
                         <th class="tg-0lax" style="text-align:center">Total</td>
                     </tr>
                 </thead>
                 <tbody>
                     @php
     $totalAll = 0;
+    $totalDisc = 0;
                     @endphp
                     @foreach($listQuoDet as $keyQuoDet => $valueQuoDet)
                     <tr>
@@ -335,11 +345,13 @@
                         <td class="tg-0lax">{{$valueQuoDet['TQUODETA_ITMQT']}}</td>
                         <td class="tg-0lax">{{$valueQuoDet['MITM_STKUOM']}}</td>
                         <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($valueQuoDet['TQUODETA_PRC'])}}</td>
-                        <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($valueQuoDet['TQUODETA_PRC'] * $valueQuoDet['TQUODETA_ITMQT'])}}</td>
+                        <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($valueQuoDet['TQUODETA_DISCAMT'] ?? 0)}}</td>
+                        <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format(($valueQuoDet['TQUODETA_PRC'] * $valueQuoDet['TQUODETA_ITMQT']) - ($valueQuoDet['TQUODETA_DISCAMT'] ?? 0))}}</td>
                     </tr>
 
                     @php
         $totalAll += ($valueQuoDet['TQUODETA_PRC'] * $valueQuoDet['TQUODETA_ITMQT']);
+        $totalDisc += ($valueQuoDet['TQUODETA_DISCAMT'] ?? 0);
                     @endphp
                     @endforeach
                     @if($headerQuo->TQUO_SERVTRANS_COST > 0)
@@ -350,18 +362,22 @@
                     </tr>
                     @endif
                     <tr>
-                        <td class="tg-0lax" colspan="5">Total</td>
+                        <td class="tg-0lax" colspan="6">Total</td>
                         <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($totalAll + $headerQuo->TQUO_SERVTRANS_COST)}}</td>
+                    </tr>
+                    <tr>
+                        <td class="tg-0lax" colspan="6">Diskon</td>
+                        <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($totalDisc)}}</td>
                     </tr>
                     @foreach($taxes as $key => $valueTax)
                     <tr>
-                        <td class="tg-0lax" colspan="5">{{$valueTax['MTAX_DESC']}}</td>
+                        <td class="tg-0lax" colspan="6">{{$valueTax['MTAX_DESC']}}</td>
                         <td class="tg-0lax" style="white-space: nowrap;text-align: right">Rp {{number_format($valueTax['TTAXM_TAXAMT'])}}</td>
                     </tr>
                     @endforeach
                     <tr>
-                        <td class="tg-0lax" colspan="5"><b>Total Tagihan</b></td>
-                        <td class="tg-0lax" style="white-space: nowrap;text-align: right"><b>Rp {{number_format($totalAll + $headerQuo->TQUO_SERVTRANS_COST + $totalTax)}}</b></td>
+                        <td class="tg-0lax" colspan="6"><b>Total Tagihan</b></td>
+                        <td class="tg-0lax" style="white-space: nowrap;text-align: right"><b>Rp {{number_format(($totalAll - $totalDisc) + $headerQuo->TQUO_SERVTRANS_COST + $totalTax)}}</b></td>
                     </tr>
                     <!-- <tr>
                         <td class="tg-0lax" colspan="5">Jasa Service & Transportasi</td>

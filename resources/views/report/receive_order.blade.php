@@ -23,6 +23,7 @@
         <div class="row" id="rowStack2">
             <div class="col mb-1">
                 <div class="btn-group btn-group-sm">
+                    <button type="button" class="btn btn-outline-primary" id="btnExportPdf" title="Export to PDF file" onclick="btnExportPdfOnclick(this)"><i class="fas fa-file-pdf"></i></button>
                     <button type="button" class="btn btn-outline-primary" id="btnExport" title="Export to spreadsheet file" onclick="btnExportOnclick(this)"><i class="fas fa-file-excel"></i></button>
                     <button type="button" class="btn btn-outline-primary" id="btnSearch" title="Search" onclick="btnSearchOnclick(this)"><i class="fas fa-search"></i></button>
                 </div>
@@ -176,7 +177,7 @@
                 const blob = new Blob([response], {
                     type: "application/vnd.ms-excel"
                 })
-                const fileName = `Sales Report ${salesIssueDateFrom.value} to ${salesIssueDateTo.value}.xlsx`
+                const fileName = `Receive Order Report ${salesIssueDateFrom.value} to ${salesIssueDateTo.value}.xlsx`
                 saveAs(blob, fileName)
                 p.innerHTML = '<i class="fas fa-file-excel"></i>'
                 p.disabled = false
@@ -198,6 +199,60 @@
                 return xhr
             },
             error: function(xhr, xopt, xthrow) {
+                const respon = Object.keys(xhr.responseJSON)
+                const div_alert = document.getElementById('div-alert')
+                let msg = ''
+                for (const item of respon) {
+                    msg += `<p>${xhr.responseJSON[item]}</p>`
+                }
+                div_alert.innerHTML = `<div class="alert alert-warning alert-dismissible fade show" role="alert">
+                    ${msg}
+                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                    </div>`
+            }
+        })
+    }
+
+    function btnExportPdfOnclick(p) {
+        p.disabled = true
+        p.innerHTML = '<i class="fas fa-spinner fa-spin"></i>'
+        const data = {
+            dateFrom: salesIssueDateFrom.value,
+            dateTo: salesIssueDateTo.value,
+            fileType: 'pdf',
+        }
+        $.ajax({
+            type: "GET",
+            data: data,
+            url: "report/received-order",
+            success: function(response) {
+                const blob = new Blob([response], {
+                    type: "application/pdf"
+                })
+                const fileName = `Receive Order Report ${salesIssueDateFrom.value} to ${salesIssueDateTo.value}.pdf`
+                saveAs(blob, fileName)
+                p.innerHTML = '<i class="fas fa-file-pdf"></i>'
+                p.disabled = false
+                alertify.success('Done')
+            },
+            xhr: function() {
+                const xhr = new XMLHttpRequest()
+                xhr.onreadystatechange = function() {
+                    if (xhr.readyState == 2) {
+                        if (xhr.status == 200) {
+                            xhr.responseType = "blob";
+                        } else {
+                            p.innerHTML = '<i class="fas fa-file-pdf"></i>'
+                            p.disabled = false
+                            xhr.responseType = "text";
+                        }
+                    }
+                }
+                return xhr
+            },
+            error: function(xhr, xopt, xthrow) {
+                p.innerHTML = '<i class="fas fa-file-pdf"></i>'
+                p.disabled = false
                 const respon = Object.keys(xhr.responseJSON)
                 const div_alert = document.getElementById('div-alert')
                 let msg = ''

@@ -210,7 +210,7 @@
                     <td><b>Rp {{number_format($total,0,".",",")}}</b></td>
                 </tr>
                 <tr>
-                    <td><b>PPN (11%)</b></td>
+                    <td><b>{{ $ppnLabel ?? 'PPN' }}</b></td>
                     <td><b>:</b></td>
                     <td><b>Rp {{number_format($ppn,0,".",",")}}</b></td>
                 </tr>

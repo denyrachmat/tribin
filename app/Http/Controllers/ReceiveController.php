@@ -1390,7 +1390,7 @@ class ReceiveController extends Controller
      * saveDirectBarcode enforces under lock on submit.
      *
      * READ-ONLY hint list, like unbarcodedSourcePools: the submit re-checks.
-     * Branch-scoped; each row carries its own location.
+     * Branch-scoped to WH1, the only location this dialog labels.
      */
     function reusableBarcodes(Request $request)
     {
@@ -1412,17 +1412,21 @@ class ReceiveController extends Controller
                 $q->select(DB::raw(1))->from('T_RCV_BC_DETAIL')
                     ->whereColumn('TRCVBC_BCCD', 'C_ITRN.id_reff');
             })
-            ->groupBy('id_reff', 'CITRN_LOCCD')
+            // Destination is always WH1 (saveDirectBarcode pins $loc='WH1'):
+            // offering stock from WH-SRV / WH-SRV-DONE would name a label
+            // this dialog cannot use.
+            ->where('CITRN_LOCCD', 'WH1')
+            ->groupBy('id_reff')
             ->havingRaw('SUM(CITRN_ITMQT) > 0')
             ->orderBy('id_reff')
-            ->select('id_reff', 'CITRN_LOCCD', DB::raw('SUM(CITRN_ITMQT) as qty'))
+            ->select('id_reff', DB::raw('SUM(CITRN_ITMQT) as qty'))
             ->get();
 
         return [
             'data' => $rows->map(fn($r) => [
                 'barcode' => $r->id_reff,
                 'qty'     => (float) $r->qty,
-                'loc'     => $r->CITRN_LOCCD,
+                'loc'     => 'WH1',
             ])->all(),
         ];
     }
@@ -1511,6 +1515,7 @@ class ReceiveController extends Controller
                     ->where('id_reff', $reuseBc)
                     ->where('CITRN_ITMCD', $itemCode)
                     ->where('CITRN_BRANCH', $branch)
+                    ->where('CITRN_LOCCD', $loc)
                     ->whereExists(function ($q) use ($reuseBc) {
                         $q->select(DB::raw(1))->from('T_RCV_BC_DETAIL')
                             ->where('TRCVBC_BCCD', $reuseBc);

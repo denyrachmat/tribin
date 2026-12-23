@@ -61,6 +61,24 @@ class ReceiveDirectBarcodeReuseTest extends TestCase
     }
 
     /** A C_ITRN row; $idReff null means un-barcoded source stock. */
+    private function seedRowAt(string $loc, string $doc, string $form, string $item, float $qty, ?string $idReff = null): void
+    {
+        DB::connection(self::CG)->table('C_ITRN')->insert([
+            'CITRN_BRANCH' => self::BRANCH,
+            'CITRN_LOCCD'  => $loc,
+            'CITRN_DOCNO'  => $doc,
+            'CITRN_ISSUDT' => '2026-07-26',
+            'CITRN_FORM'   => $form,
+            'CITRN_ITMCD'  => $item,
+            'CITRN_ITMQT'  => $qty,
+            'CITRN_PRCPER' => 1000,
+            'CITRN_PRCAMT' => $qty * 1000,
+            'id_reff'      => $idReff,
+            'created_by'   => 'zzreuse',
+            'created_at'   => '2026-07-26 08:00:00',
+        ]);
+    }
+
     private function seedRow(string $doc, string $form, string $item, float $qty, ?string $idReff = null): void
     {
         DB::connection(self::CG)->table('C_ITRN')->insert([
@@ -303,5 +321,46 @@ class ReceiveDirectBarcodeReuseTest extends TestCase
         ]);
         $res->assertStatus(406);
         $res->assertJsonStructure(['barcode']);
+    }
+
+    /** WH1-only: stock outside WH1 is never offered, and refused on submit. */
+    public function test_barcode_with_stock_only_outside_wh1_is_not_offered_or_accepted(): void
+    {
+        $srcItem = 'ZZREUSE-ITM-8';
+        $bc = 'ZZREUSE-BC-8';
+        $this->seedRow('ZZREUSE-SRC-8', 'INC-SHP', $srcItem, 5);
+        $this->seedRowAt('WH-SRV', 'ZZREUSE-OLD-8', 'BC-DIRECT', $srcItem, 6, $bc);
+        $this->seedRegistry($bc, 'ZZREUSE-OLD-8', $srcItem, 6);
+
+        $this->assertNotContains($bc, $this->offeredBarcodes($srcItem), 'Non-WH1 stock offered');
+
+        $this->asUser();
+        $res = $this->post('receive/saveDirectBarcode', [
+            'source_docno' => 'ZZREUSE-SRC-8',
+            'source_form'  => 'INC-SHP',
+            'item_code'    => $srcItem,
+            'quantity'     => 1,
+            'barcode'      => $bc,
+        ]);
+        $res->assertStatus(406);
+    }
+
+    /** Same barcode at WH1 + WH-SRV yields ONE option carrying the WH1 quantity. */
+    public function test_barcode_splits_across_locations_is_one_wh1_option(): void
+    {
+        $srcItem = 'ZZREUSE-ITM-9';
+        $bc = 'ZZREUSE-BC-9';
+        $this->seedRow('ZZREUSE-SRC-9', 'INC-SHP', $srcItem, 5);
+        $this->seedRow('ZZREUSE-OLD-9', 'BC-DIRECT', $srcItem, 4, $bc);
+        $this->seedRowAt('WH-SRV', 'ZZREUSE-OLD-9', 'BC-DIRECT', $srcItem, 7, $bc);
+        $this->seedRegistry($bc, 'ZZREUSE-OLD-9', $srcItem, 11);
+
+        $this->asUser();
+        $res = $this->get('receive/reusableBarcodes?item_code=' . urlencode($srcItem));
+        $res->assertStatus(200);
+        $rows = array_values(array_filter($res->json('data') ?? [], fn ($r) => ($r['barcode'] ?? null) === $bc));
+        $this->assertCount(1, $rows, 'Same barcode listed more than once: ' . json_encode($rows));
+        $this->assertSame(4.0, (float) $rows[0]['qty']);
+        $this->assertSame('WH1', $rows[0]['loc']);
     }
 }

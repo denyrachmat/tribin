@@ -14,6 +14,7 @@ use App\Models\User;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Exception;
 use Illuminate\Http\Exceptions\HttpResponseException;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Crypt;
@@ -38,39 +39,9 @@ class ReceiveController extends Controller
      * The one thing that disqualifies an ADJ row is a barcoded twin at the same
      * docno+item+location - t_3437afbb nulled id_reff on 732 such duplicates, and
      * labelling them again would repeat the double-count of t_1b8292a2. See
-     * excludeAdjWithBarcodedTwin().
+     * adjShadowedDocItems().
      */
     private const ADJUSTMENT_FORMS = ['ADJ-INC', 'ADJ-OUT'];
-
-    /**
-     * Drop ADJ rows that already have a barcoded ADJ twin at the same
-     * docno+item+location+branch.
-     *
-     * Only ADJ candidates are tested: for any other form a barcoded sibling at
-     * the same key is the normal outcome of partial labelling (INC-SHP split into
-     * a BC-DIRECT row plus a NULL remainder) and must never be dropped here.
-     * ADJ-OUT needs no separate exclusion - its qty is negative, so the
-     * `CITRN_ITMQT > 0` filter in both callers already removes it.
-     *
-     * Shared by the picker and the submit path - one rule, one place - so a
-     * direct POST naming a shadowed ADJ docno is rejected, not merely hidden.
-     */
-    private static function excludeAdjWithBarcodedTwin($query): void
-    {
-        $query->where(function ($w) {
-            $w->whereNotIn('C_ITRN.CITRN_FORM', self::ADJUSTMENT_FORMS)
-                ->orWhereNotExists(function ($sub) {
-                    $sub->select(DB::raw(1))
-                        ->from('C_ITRN as adj_twin')
-                        ->whereColumn('adj_twin.CITRN_DOCNO', 'C_ITRN.CITRN_DOCNO')
-                        ->whereColumn('adj_twin.CITRN_ITMCD', 'C_ITRN.CITRN_ITMCD')
-                        ->whereColumn('adj_twin.CITRN_LOCCD', 'C_ITRN.CITRN_LOCCD')
-                        ->whereColumn('adj_twin.CITRN_BRANCH', 'C_ITRN.CITRN_BRANCH')
-                        ->whereNotNull('adj_twin.id_reff')
-                        ->whereIn('adj_twin.CITRN_FORM', self::ADJUSTMENT_FORMS);
-                });
-        });
-    }
 
     public function __construct()
     {
@@ -1133,45 +1104,185 @@ class ReceiveController extends Controller
     }
 
     /**
-     * Un-barcoded WH1 stock rows for an item, oldest first, locked for the
-     * caller's transaction.
+     * FIFO remainder per ledger row, in cents, keyed by C_ITRN.id.
+     *
+     * A document's stock is not its own qty. The un-barcoded ledger of one item
+     * at one location is the whole set of id_reff-null movements in
+     * (CITRN_ISSUDT, id) order; a negative row (OUT-SHP / OUT-TRF-LOC / ADJ-OUT)
+     * consumes the OLDEST open document first, so what a document can still
+     * supply is what survives after every older movement has had its say.
+     * Summing the remainders reproduces SUM(CITRN_ITMQT) for the item, which is
+     * the invariant the picker total restates.
+     *
+     * $rows must be ordered by item, then (CITRN_ISSUDT, id) - the deque is
+     * cleared whenever the item changes, so one call may span many items.
+     * Debt that outlives the open documents is carried to the next positive row
+     * of the SAME item, and dropped only when the item changes: an item may go
+     * negative and come back, and its later stock is already spent by that gap.
+     *
+     * @return array<int,int>  cents per row id; 0 for consumed and OUT rows
+     */
+    private static function fifoRemainingCents($rows): array
+    {
+        $toCents = fn($v): int => (int) round((float) $v * 100);
+
+        $remaining = [];
+        $open = [];   // row ids of open positive rows, oldest first
+        $item = null;
+        $carry = 0;   // leftover OUT debt of the current item (oversold: ledger went negative)
+
+        foreach ($rows as $row) {
+            if ($item !== $row->CITRN_ITMCD) {
+                $item = $row->CITRN_ITMCD;
+                $open = [];
+                $carry = 0;
+            }
+
+            $qty = $toCents($row->CITRN_ITMQT);
+
+            if ($qty > 0) {
+                // An earlier OUT row of the same item oversold the ledger; the
+                // debt eats this row too, otherwise the totals stop matching
+                // SUM(CITRN_ITMQT) and drained stock would be offered again.
+                if ($carry > 0) {
+                    $take = min($carry, $qty);
+                    $qty -= $take;
+                    $carry -= $take;
+                }
+                $remaining[$row->id] = $qty;
+                if ($qty > 0) {
+                    $open[] = $row->id;
+                }
+                continue;
+            }
+
+            $remaining[$row->id] = 0;
+            // Consecutive OUT rows compound their debt; -$qty alone would drop
+            // what the previous negative row left owing.
+            $debt = $carry - $qty;
+
+            while ($debt > 0 && $open) {
+                $head = $open[0];
+                if ($remaining[$head] <= 0) {
+                    array_shift($open);
+                    continue;
+                }
+                $take = min($debt, $remaining[$head]);
+                $remaining[$head] -= $take;
+                $debt -= $take;
+                if ($remaining[$head] <= 0) {
+                    array_shift($open);
+                }
+            }
+
+            $carry = $debt;   // anything left over is owed by the next positive row
+        }
+
+        return $remaining;
+    }
+
+    /**
+     * "docno|item" keys whose ADJ stock is shadowed by a barcoded twin at the
+     * same docno+item+location+branch.
+     *
+     * t_3437afbb nulled id_reff on 732 duplicate ADJ rows, so a null ADJ row
+     * with a barcoded twin is a ghost: labelling it again would repeat the
+     * double-count of t_1b8292a2. Only ADJ rows are tested - for any other form
+     * a barcoded sibling is the normal outcome of partial labelling.
+     *
+     * Shared by the picker and the submit path - one rule, one place - so a
+     * direct POST naming a shadowed ADJ docno is rejected, not merely hidden.
+     * Shadowed rows stay in the FIFO ledger (they are real movements that OUT
+     * rows ate against) but hold no takeable remainder.
+     */
+    private function adjShadowedDocItems(string $loc, string $branch): array
+    {
+        return DB::connection($this->dedicatedConnection)->table('C_ITRN')
+            ->where('CITRN_BRANCH', $branch)
+            ->where('CITRN_LOCCD', $loc)
+            ->whereNotNull('id_reff')
+            ->whereIn('CITRN_FORM', self::ADJUSTMENT_FORMS)
+            ->select('CITRN_DOCNO', 'CITRN_ITMCD')
+            ->distinct()
+            ->get()
+            ->mapWithKeys(fn($r) => [$r->CITRN_DOCNO . '|' . $r->CITRN_ITMCD => true])
+            ->all();
+    }
+
+    /** Whether one document's row of an ADJ form is shadowed by a barcoded twin. */
+    private static function rowIsShadowed($row, array $shadowed): bool
+    {
+        return in_array($row->CITRN_FORM, self::ADJUSTMENT_FORMS, true)
+            && isset($shadowed[$row->CITRN_DOCNO . '|' . $row->CITRN_ITMCD]);
+    }
+
+    /**
+     * Un-barcoded movements of one item at one location/branch, oldest first.
      *
      * C_ITRN.id_reff is overloaded: on receive lines it holds the integer
      * T_RCV_DETAIL id (set by submit/confirmIncoming), on barcoded stock it
      * holds the barcode string. So "already labelled" is simply "id_reff is
      * not null" - same rule transferRequestController::unbarcodedStock uses.
      *
-     * Only positive rows count: OUT-SHP / OUT-TRF rows carry negative qty and
-     * used to be netted in, which drove the sum below zero for every company
-     * and made every create fail with "Stock not enough".
+     * The WHOLE ledger is returned, not just the chosen document: an OUT row on
+     * another document is what decides how much of this document is still
+     * there (see fifoRemainingCents). Negative rows are deliberately kept - they
+     * are the consumers.
      *
-     * Ownership is the full source key - item, document, form, location,
-     * branch - because a barcode labels stock that already exists at that
-     * exact key. There is deliberately no item-only, item+location, or
-     * guessed-form fallback: those let one document's stock be labelled by
-     * another document's request.
-     *
-     * lockForUpdate matters: a barcode is a label on stock that already exists,
+     * $lockForUpdate matters: a barcode is a label on stock that already exists,
      * so two concurrent creates must not both see the same rows and stamp the
      * same physical quantity twice. Callers must already be in a transaction.
      */
-    private function lockUnbarcodedStock(string $item, string $docNo, string $form, string $loc, string $branch)
+    private function unbarcodedLedger(string $item, string $loc, string $branch, bool $lockForUpdate = false)
     {
-        $query = C_ITRN::on($this->dedicatedConnection)
+        $query = DB::connection($this->dedicatedConnection)->table('C_ITRN')
             ->where('CITRN_ITMCD', $item)
-            ->where('CITRN_DOCNO', $docNo)
-            ->where('CITRN_FORM', $form)
             ->where('CITRN_LOCCD', $loc)
             ->where('CITRN_BRANCH', $branch)
             ->whereNull('id_reff')
-            ->where('CITRN_ITMQT', '>', 0)
-            ->orderBy('id')
-            ->lockForUpdate();
+            ->where('CITRN_ITMQT', '<>', 0)
+            ->orderBy('CITRN_ISSUDT')
+            ->orderBy('id');
 
-        // Same source rule as the picker (see excludeAdjWithBarcodedTwin).
-        self::excludeAdjWithBarcodedTwin($query);
+        if ($lockForUpdate) {
+            $query->lockForUpdate();
+        }
 
         return $query->get();
+    }
+
+    /**
+     * The rows one document may still supply, each paired with its FIFO
+     * remainder, locked for the caller's transaction.
+     *
+     * A barcode labels stock that already exists at that exact source key -
+     * item, document, form, location, branch - so there is deliberately no
+     * item-only, item+location, or guessed-form fallback.
+     *
+     * The cap is the row's REMAINDER, never the row's own qty: an older OUT row
+     * already spent part of it. OUT rows are never touched - they stay in the
+     * ledger, so a recompute after a take yields (total - take).
+     *
+     * @return array<int,array{row:object,remaining:int}>  cents, FIFO order
+     */
+    private function lockUnbarcodedStock(string $item, string $docNo, string $form, string $loc, string $branch): array
+    {
+        $ledger = $this->unbarcodedLedger($item, $loc, $branch, true);
+        $remaining = self::fifoRemainingCents($ledger);
+        $shadowed = $this->adjShadowedDocItems($loc, $branch);
+
+        $pool = [];
+        foreach ($ledger as $row) {
+            if ($row->CITRN_DOCNO !== $docNo || $row->CITRN_FORM !== $form) {
+                continue;
+            }
+            if (self::rowIsShadowed($row, $shadowed)) {
+                continue;
+            }
+            $pool[] = ['row' => $row, 'remaining' => $remaining[$row->id] ?? 0];
+        }
+
+        return $pool;
     }
 
     /**
@@ -1219,22 +1330,28 @@ class ReceiveController extends Controller
     }
 
     /**
-     * Source pools the direct-barcode picker may offer.
+     * Source pools the direct-barcode picker may offer, one row per document
+     * that can STILL supply stock, with available_qty = its FIFO remainder.
      *
      * READ-ONLY by contract: no lock, no write, no transaction. The submit path
-     * (saveDirectBarcode) re-checks availability under lockForUpdate, so this is
-     * a hint list, never a reservation.
+     * (saveDirectBarcode) re-checks under lockForUpdate, so this is a hint list,
+     * never a reservation.
      *
-     * The predicate is deliberately the same conditions as lockUnbarcodedStock()
-     * - same branch, same location, same id_reff IS NULL, same qty > 0, same
-     * excludeAdjWithBarcodedTwin() rule - so anything shown here is a valid
-     * submit candidate. A pool
-     * is the full ownership key (docno, form, item, location, branch); the item
-     * is not summed across documents because one document's stock may not be
-     * labelled by another document's request.
+     * Remaining is computed over the whole un-barcoded ledger of the item
+     * (fifoRemainingCents): a document that OUT rows already fully consumed
+     * holds 0 and is not offered at all - the picker used to show
+     * ADJ-INC 100/100/209 as 409 for SP-03114 WH1 when the balance was 209.
+     * Summing available_qty across the rows of one item reproduces
+     * SUM(CITRN_ITMQT) for that item at this location, and every offered row is
+     * a valid submit candidate.
      *
      * branch and location come from the server (Auth::user()->branch and the
      * WH1 warehouse saveDirectBarcode uses); client input for them is ignored.
+     *
+     * Pagination is done in PHP over the aggregated rows: the remainder is a
+     * running computation, so the zero-remainder filter cannot be pushed into
+     * the SQL without a window function (not portable to every driver this app
+     * ships against).
      */
     function unbarcodedSourcePools(Request $request)
     {
@@ -1253,41 +1370,76 @@ class ReceiveController extends Controller
             ->where('C_ITRN.CITRN_BRANCH', $branch)
             ->where('C_ITRN.CITRN_LOCCD', $loc)
             ->whereNull('C_ITRN.id_reff')
-            ->where('C_ITRN.CITRN_ITMQT', '>', 0)
-            ->when($term !== '', function ($w) use ($term) {
-                $w->where(function ($f) use ($term) {
-                    $f->where('C_ITRN.CITRN_DOCNO', 'like', "%{$term}%")
-                        ->orWhere('C_ITRN.CITRN_ITMCD', 'like', "%{$term}%")
-                        ->orWhere('M_ITM.MITM_ITMNM', 'like', "%{$term}%");
-                });
-            })
-            ->groupBy(
+            ->where('C_ITRN.CITRN_ITMQT', '<>', 0)
+            // The term is applied AFTER the FIFO fold below: filtering the rows
+            // first would hide the OUT rows that drained a document and let a
+            // search by an old docno resurrect stock it no longer has.
+            ->orderBy('C_ITRN.CITRN_ITMCD')
+            ->orderBy('C_ITRN.CITRN_ISSUDT')
+            ->orderBy('C_ITRN.id')
+            // Raw column names, not aliases: fifoRemainingCents() reads them.
+            ->select(
+                'C_ITRN.id',
                 'C_ITRN.CITRN_DOCNO',
                 'C_ITRN.CITRN_FORM',
                 'C_ITRN.CITRN_ITMCD',
                 'C_ITRN.CITRN_LOCCD',
-                'C_ITRN.CITRN_BRANCH'
-            )
-            ->select(
-                'C_ITRN.CITRN_DOCNO as source_docno',
-                'C_ITRN.CITRN_FORM as source_form',
-                'C_ITRN.CITRN_ITMCD as item_code',
-                'C_ITRN.CITRN_LOCCD as location',
-                'C_ITRN.CITRN_BRANCH as branch',
-                // Aggregated, not grouped: the name is a display attribute and
-                // grouping by it would break ONLY_FULL_GROUP_BY portability.
-                DB::raw('MAX(M_ITM.MITM_ITMNM) as item_name'),
-                DB::raw('SUM(C_ITRN.CITRN_ITMQT) as available_qty'),
-                DB::raw('MIN(C_ITRN.CITRN_ISSUDT) as entry_date')
-            )
-            ->orderBy('entry_date')
-            ->orderBy('source_docno');
+                'C_ITRN.CITRN_BRANCH',
+                'C_ITRN.CITRN_ISSUDT',
+                'C_ITRN.CITRN_ITMQT',
+                'M_ITM.MITM_ITMNM as MITM_ITMNM'
+            );
 
-        // ADJ rows shadowed by a barcoded twin are not a legal source; the
-        // submit path applies the same rule (lockUnbarcodedStock).
-        self::excludeAdjWithBarcodedTwin($query);
+        $ledger = $query->get();
+        $remaining = self::fifoRemainingCents($ledger);
+        $shadowed  = $this->adjShadowedDocItems($loc, $branch);
 
-        return $query->paginate($size, ['*'], 'page', $page);
+        // Fold the ledger into one row per document. The ledger is already
+        // ordered (ISSUDT, id), so the first surviving row of a doc is its
+        // oldest movement and its date.
+        $pools = [];
+        foreach ($ledger as $row) {
+            $left = $remaining[$row->id] ?? 0;
+            if ($left <= 0 || self::rowIsShadowed($row, $shadowed)) {
+                continue;
+            }
+
+            $key = $row->CITRN_DOCNO . '|' . $row->CITRN_FORM . '|' . $row->CITRN_ITMCD
+                . '|' . $row->CITRN_LOCCD . '|' . $row->CITRN_BRANCH;
+
+            if (!isset($pools[$key])) {
+                $pools[$key] = [
+                    'source_docno'  => $row->CITRN_DOCNO,
+                    'source_form'   => $row->CITRN_FORM,
+                    'item_code'     => $row->CITRN_ITMCD,
+                    'item_name'     => $row->MITM_ITMNM,
+                    'location'      => $row->CITRN_LOCCD,
+                    'branch'        => $row->CITRN_BRANCH,
+                    'available_qty' => 0.0,
+                    'entry_date'    => $row->CITRN_ISSUDT,
+                ];
+            }
+
+            $pools[$key]['available_qty'] = round($pools[$key]['available_qty'] + $left / 100, 2);
+        }
+
+        if ($term !== '') {
+            $pools = array_filter($pools, fn($p) => stripos((string) $p['source_docno'], $term) !== false
+                || stripos((string) $p['item_code'], $term) !== false
+                || stripos((string) $p['item_name'], $term) !== false);
+        }
+
+        $pools = array_values($pools);
+
+        usort($pools, fn($a, $b) => [$a['entry_date'], $a['source_docno']] <=> [$b['entry_date'], $b['source_docno']]);
+
+        $total = count($pools);
+        $slice = array_slice($pools, ($page - 1) * $size, $size);
+
+        return new LengthAwarePaginator($slice, $total, $size, $page, [
+            'path'  => $request->url(),
+            'query' => $request->query(),
+        ]);
     }
 
     function saveDirectBarcode(Request $request)
@@ -1337,14 +1489,16 @@ class ReceiveController extends Controller
 
         try {
             // Availability is recomputed here, under the row locks - never
-            // summed beforehand on unlocked rows.
-            $rows = $this->lockUnbarcodedStock($itemCode, $sourceDocNo, $sourceForm, $loc, $branch);
+            // summed beforehand on unlocked rows. The cap is the FIFO remainder
+            // of the CHOSEN document, the same rule the picker shows, so a doc
+            // that OUT rows already drained can no longer be labelled.
+            $pool = $this->lockUnbarcodedStock($itemCode, $sourceDocNo, $sourceForm, $loc, $branch);
             $availableC = 0;
-            foreach ($rows as $row) {
-                $availableC += (int) round((float) $row->CITRN_ITMQT * 100);
+            foreach ($pool as $entry) {
+                $availableC += $entry['remaining'];
             }
 
-            if ($rows->isEmpty() || $availableC < $requestedC) {
+            if ($availableC < $requestedC) {
                 $conn->rollBack();
                 return response()->json([
                     'item_code' => [
@@ -1363,14 +1517,24 @@ class ReceiveController extends Controller
             // Consume the locked pool: each touched source row is split into a
             // labelled portion (new row carrying id_reff) plus a remainder that
             // stays un-barcoded on the original row. No net-new inventory.
+            //
+            // The take is capped at the row's FIFO remainder, never its own qty:
+            // an older OUT row already spent the difference, and that OUT row is
+            // left untouched. Positives shrink by exactly the take, so a
+            // recompute after the take yields (old total - take).
             $remainingC = $requestedC;
-            foreach ($rows as $row) {
+            foreach ($pool as $entry) {
                 if ($remainingC <= 0) {
                     break;
                 }
 
-                $rowC   = (int) round((float) $row->CITRN_ITMQT * 100);
-                $takeC  = min($remainingC, $rowC);
+                $row      = $entry['row'];
+                $takeC    = min($remainingC, $entry['remaining']);
+                if ($takeC <= 0) {
+                    continue;
+                }
+
+                $rowC  = (int) round((float) $row->CITRN_ITMQT * 100);
                 [$takeAmt, $restAmt] = self::splitAmount((float) $row->CITRN_PRCAMT, $takeC / 100, $rowC / 100);
 
                 C_ITRN::on($this->dedicatedConnection)->create([

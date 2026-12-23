@@ -1503,7 +1503,7 @@ class ReceiveController extends Controller
             'item_code' => 'required|string',
             'quantity' => 'required|numeric|gt:0',
             // Optional: reuse an EXISTING same-item barcode as the destination.
-            'barcode' => 'nullable|string|max:50',
+            'barcode' => 'nullable|string|max:19', // C_ITRN.id_reff is varchar(19)
         ]);
 
         if ($validator->fails()) {

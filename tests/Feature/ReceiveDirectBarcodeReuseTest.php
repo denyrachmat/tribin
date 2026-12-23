@@ -299,7 +299,7 @@ class ReceiveDirectBarcodeReuseTest extends TestCase
             'source_form'  => 'INC-SHP',
             'item_code'    => $srcItem,
             'quantity'     => 1,
-            'barcode'      => str_repeat('Z', 60),
+            'barcode'      => str_repeat('Z', 20),
         ]);
         $res->assertStatus(406);
         $res->assertJsonStructure(['barcode']);

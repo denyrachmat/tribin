@@ -626,6 +626,7 @@ Route::group(['middleware' => 'cors'], function () {
             Route::get('checkLastBarcode/{id}', [ReceiveController::class, 'checkLastBarcode']);
             Route::post('saveDirectBarcode', [ReceiveController::class, 'saveDirectBarcode']);
             Route::get('unbarcodedSourcePools', [ReceiveController::class, 'unbarcodedSourcePools']);
+            Route::get('reusableBarcodes', [ReceiveController::class, 'reusableBarcodes']);
             Route::get('debitOrder/{id}', [ReceiveController::class, 'debitOrder']);
         });
 

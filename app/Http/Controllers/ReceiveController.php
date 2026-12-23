@@ -1379,6 +1379,54 @@ class ReceiveController extends Controller
         ]);
     }
 
+    /**
+     * Existing barcodes of ONE item that still carry stock at this
+     * branch/location, so the operator may label a source pool with a barcode
+     * already printed and on the shelf instead of generating a new one.
+     *
+     * A barcode string is not unique inside a CG - one string may label several
+     * items and outlive its own stock - so both the item filter and the
+     * positive SUM() are required. That pair is the same rule
+     * saveDirectBarcode enforces under lock on submit.
+     *
+     * READ-ONLY hint list, like unbarcodedSourcePools: the submit re-checks.
+     * Branch-scoped; each row carries its own location.
+     */
+    function reusableBarcodes(Request $request)
+    {
+        $item = trim((string) $request->input('item_code', ''));
+        if ($item === '') {
+            return response()->json(['item_code' => ['item_code is required']], 406);
+        }
+
+        $branch = Auth::user()->branch;
+
+        // Only REGISTERED barcodes: C_ITRN.id_reff is overloaded - receive lines
+        // posted by submit() store the numeric T_RCV_DETAIL id there. Offering
+        // those would label stock with a string no scanner can resolve.
+        $rows = DB::connection($this->dedicatedConnection)->table('C_ITRN')
+            ->where('CITRN_BRANCH', $branch)
+            ->where('CITRN_ITMCD', $item)
+            ->whereNotNull('id_reff')
+            ->whereExists(function ($q) {
+                $q->select(DB::raw(1))->from('T_RCV_BC_DETAIL')
+                    ->whereColumn('TRCVBC_BCCD', 'C_ITRN.id_reff');
+            })
+            ->groupBy('id_reff', 'CITRN_LOCCD')
+            ->havingRaw('SUM(CITRN_ITMQT) > 0')
+            ->orderBy('id_reff')
+            ->select('id_reff', 'CITRN_LOCCD', DB::raw('SUM(CITRN_ITMQT) as qty'))
+            ->get();
+
+        return [
+            'data' => $rows->map(fn($r) => [
+                'barcode' => $r->id_reff,
+                'qty'     => (float) $r->qty,
+                'loc'     => $r->CITRN_LOCCD,
+            ])->all(),
+        ];
+    }
+
     function saveDirectBarcode(Request $request)
     {
         ini_set('max_execution_time', 700);
@@ -1391,6 +1439,8 @@ class ReceiveController extends Controller
             'source_form' => 'required|string',
             'item_code' => 'required|string',
             'quantity' => 'required|numeric|gt:0',
+            // Optional: reuse an EXISTING same-item barcode as the destination.
+            'barcode' => 'nullable|string|max:19', // C_ITRN.id_reff is varchar(19)
         ]);
 
         if ($validator->fails()) {
@@ -1446,9 +1496,47 @@ class ReceiveController extends Controller
                 ], 406);
             }
 
-            $bc = $this->checkLastBarcode(true)['lastBarcode'];
-            if (empty($bc)) {
-                throw new Exception('Barcode generator returned no value');
+            $reuseBc = trim((string) $request->input('barcode', ''));
+            if ($reuseBc !== '') {
+                // Reuse is a label on stock the SAME ITEM already carries: the
+                // string must own rows of this item here whose total is still
+                // positive. A barcode is not unique inside a CG - it can name
+                // another item, or every row of it may have been consumed - and
+                // either case would put the pool under a label that does not
+                // describe it. Checked under the same lock as the pool.
+                // Rows, not SUM(): a locking read cannot carry an aggregate.
+                // Must be a REGISTERED barcode (registry row), not a numeric
+                // T_RCV_DETAIL id that submit() left in id_reff.
+                $bbRows = C_ITRN::on($this->dedicatedConnection)
+                    ->where('id_reff', $reuseBc)
+                    ->where('CITRN_ITMCD', $itemCode)
+                    ->where('CITRN_BRANCH', $branch)
+                    ->whereExists(function ($q) use ($reuseBc) {
+                        $q->select(DB::raw(1))->from('T_RCV_BC_DETAIL')
+                            ->where('TRCVBC_BCCD', $reuseBc);
+                    })
+                    ->lockForUpdate()
+                    ->get(['CITRN_ITMQT']);
+
+                $bbC = 0;
+                foreach ($bbRows as $bbRow) {
+                    $bbC += (int) round((float) $bbRow->CITRN_ITMQT * 100);
+                }
+
+                if ($bbC <= 0) {
+                    $conn->rollBack();
+                    return response()->json([
+                        'barcode' => [
+                            "Barcode {$reuseBc} holds no stock for item {$itemCode} and cannot be reused",
+                        ],
+                    ], 406);
+                }
+                $bc = $reuseBc;
+            } else {
+                $bc = $this->checkLastBarcode(true)['lastBarcode'];
+                if (empty($bc)) {
+                    throw new Exception('Barcode generator returned no value');
+                }
             }
 
             // Consume the locked pool: each touched source row is split into a

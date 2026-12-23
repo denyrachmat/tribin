@@ -281,4 +281,55 @@ class ReceiveDirectBarcodeFifoPoolTest extends TestCase
 
         $this->assertSame([], $pools, '+100,-150,+100,-150,+100: ' . json_encode($pools));
     }
+
+    /**
+     * FIFO is per item: debt of one oversold item must not touch another
+     * item's remainder, and a net-negative item offers nothing at all.
+     */
+    public function test_ledger_is_fifo_per_item_and_net_negative_item_is_hidden(): void
+    {
+        $rows = [
+            ['ZZFIFO-ITM-2', 'ZZFIFO-M1', 'ADJ-INC', '2026-07-01', 100],
+            ['ZZFIFO-ITM-2', 'ZZFIFO-M2', 'ADJ-OUT', '2026-07-02', -150],
+            ['ZZFIFO-ITM-2', 'ZZFIFO-M3', 'ADJ-INC', '2026-07-03', 100],
+            ['ZZFIFO-ITM-3', 'ZZFIFO-N1', 'ADJ-INC', '2026-07-01', 40],
+            ['ZZFIFO-ITM-4', 'ZZFIFO-P1', 'ADJ-INC', '2026-07-01', 10],
+            ['ZZFIFO-ITM-4', 'ZZFIFO-P2', 'ADJ-OUT', '2026-07-02', -25],
+        ];
+        foreach ($rows as [$item, $doc, $form, $date, $qty]) {
+            DB::connection(self::CG)->table('C_ITRN')->insert([
+                'CITRN_BRANCH' => self::BRANCH,
+                'CITRN_LOCCD'  => self::LOC,
+                'CITRN_DOCNO'  => $doc,
+                'CITRN_ISSUDT' => $date,
+                'CITRN_FORM'   => $form,
+                'CITRN_ITMCD'  => $item,
+                'CITRN_ITMQT'  => $qty,
+                'CITRN_PRCPER' => 1000,
+                'CITRN_PRCAMT' => $qty * 1000,
+                'id_reff'      => null,
+                'created_by'   => 'zzfifo',
+                'created_at'   => $date . ' 08:00:00',
+            ]);
+        }
+
+        $this->asUser();
+        $res = $this->get('receive/unbarcodedSourcePools?q=ZZFIFO&per_page=500');
+        $res->assertStatus(200);
+
+        $got = [];
+        foreach ($res->json('data') ?? [] as $row) {
+            $row = (array) $row;
+            if (str_starts_with((string) $row['item_code'], 'ZZFIFO-ITM-')) {
+                $got[] = [$row['item_code'], $row['source_docno'], (float) $row['available_qty']];
+            }
+        }
+
+        // Pool order is the endpoint's newest-first listing; compare the set.
+        sort($got);
+        $this->assertSame([
+            ['ZZFIFO-ITM-2', 'ZZFIFO-M3', 50.0],
+            ['ZZFIFO-ITM-3', 'ZZFIFO-N1', 40.0],
+        ], $got, 'per-item FIFO: ' . json_encode($got));
+    }
 }
